@@ -238,6 +238,10 @@ impl Session {
             spectators: self.watching.published,
             world_epoch: 0,
             view_epoch: self.runner.view_epoch,
+            // Only a live trial can arm interruption protection. Practice
+            // edits must not churn reliable subject cards.
+            attempt: (self.runner.phase() == carve_plugins::Phase::Running)
+                .then(|| self.runner.attempt()),
         }
     }
 

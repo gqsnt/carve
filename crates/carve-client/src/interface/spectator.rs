@@ -280,7 +280,7 @@ mod tests {
 /// parked viewer has no statistics. Both camera sources must show the runner.
 #[test]
 fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> {
-    use crate::{game::Game, interface::Interface, render::hud::Scrub};
+    use crate::{game::Game, interface::Interface, interface::Scrub};
     use carve_sim::UserCmd;
     use std::time::{Duration, Instant};
     use winit::keyboard::KeyCode::*;
@@ -344,7 +344,7 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
         let super::Intent::Command(line) = Scrub::shortcut(&g, k).unwrap().intent(&g) else {
             anyhow::bail!("missing transport command")
         };
-        assert!(g.enqueue(&line));
+        assert!(g.enqueue(line.as_str()));
         g.step(UserCmd::default())?;
         ui.update(&g, Duration::ZERO);
         let h = g.view.hud;

@@ -131,6 +131,7 @@ impl Display {
             Suboptimal(f) => (f, true),
             Timeout | Occluded => return Ok(false),
             Outdated => {
+                lobby.invalidate_geometry();
                 self.resize(screen, self.window.inner_size())?;
                 return Ok(false);
             }
@@ -140,6 +141,7 @@ impl Display {
                     self.gpu.adapter.is_surface_supported(&self.surface),
                     "surface incompatible after recovery"
                 );
+                lobby.invalidate_geometry();
                 self.resize(screen, self.window.inner_size())?;
                 return Ok(false);
             }
@@ -153,7 +155,11 @@ impl Display {
                 &self.depth,
                 play.paused().then_some(lobby),
             )?,
-            Screen::Menu(hud) => hud.menu_frame(&self.gpu, lobby, &view, &self.depth)?,
+            Screen::Menu(hud) => {
+                let (id, output) = hud.menu_frame(&self.gpu, lobby, &view, &self.depth)?;
+                lobby.submitted(output, self.size(), None);
+                id
+            }
         };
         // A Wayland frame callback couples redraw requests to compositor
         // refresh. Only request that throttle in a FIFO presentation mode.
@@ -162,6 +168,7 @@ impl Display {
         }
         self.gpu.present(frame)?;
         if suboptimal {
+            lobby.invalidate_geometry();
             self.resize(screen, self.window.inner_size())?;
         }
         Ok(true)

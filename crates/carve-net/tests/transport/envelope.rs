@@ -262,6 +262,7 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
         historical: false,
         world_epoch: 0,
         view_epoch: 0,
+        attempt: None,
     };
     let raw = c.encode().context("card")?;
     assert_eq!(&raw[..9], b"\x01\x06\0bright");
@@ -289,7 +290,19 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
         &[21, 4, 0, 5, 0, 0, 0, 22, 4, 0, 7, 0, 0, 0]
     );
     assert_eq!(CourseContext::decode(&wire), Some(live));
-    for tag in [21, 22] {
+    for serial in [0, u64::MAX] {
+        let run = CourseContext {
+            attempt: Some(serial),
+            ..live
+        };
+        let latest = run.encode().context("attempt tag")?;
+        assert_eq!(&latest[..wire.len()], &wire[..]);
+        assert_eq!(&latest[wire.len()..wire.len() + 3], &[23, 8, 0]);
+        assert_eq!(CourseContext::decode(&latest), Some(run));
+        assert!(CourseContext::decode(&[&latest[..], &latest[wire.len()..]].concat()).is_none());
+        assert!(CourseContext::decode(&latest[..latest.len() - 1]).is_none());
+    }
+    for tag in [21, 22, 23] {
         assert!(CourseContext::decode(&[&wire[..], &[tag, 4, 0, 9, 0, 0, 0]].concat()).is_none());
     }
     let mut view = View {

@@ -374,7 +374,7 @@ impl Lobby {
         }
         self.options.zones = play.ui.zones;
         self.options.crosshair = play.ui.crosshair;
-        self.live.sync(&play.game, &play.ui);
+        self.live.sync(&play.game);
         self.open(page);
     }
 

@@ -9,7 +9,7 @@ impl Lobby {
                 || self.bind_focus
                 || self.page.search_maps()
                 || self.page == Page::Ranks && self.live.sheet.is_none()
-                || self.console.modal == ClientModal::Console
+                || self.console().is_some()
                 || self.edit.is_some()
                 || matches!(self.page, Page::Maps | Page::Connect))
     }
@@ -32,6 +32,12 @@ impl Lobby {
         if self.held_modifier == Some(key) && self.capture.is_some() {
             self.held_modifier = None;
         }
+    }
+    pub fn blur(&mut self) {
+        self.release();
+        self.held_modifier = None;
+        self.modifiers = 0;
+        self.invalidate_geometry();
     }
     pub fn release(&mut self) {
         self.drag = None;
@@ -72,8 +78,7 @@ impl Lobby {
             }
             return true;
         }
-        let next = if self.console.modal == ClientModal::Console
-            || self.capture.is_some() && self.conflict.is_none()
+        let next = if self.console().is_some() || self.capture.is_some() && self.conflict.is_none()
         {
             None
         } else {
@@ -120,9 +125,9 @@ impl Lobby {
         if self.capture.is_some() {
             return self.capture_key(Some(Key::mouse(button)));
         }
-        if self.console.modal == ClientModal::Console {
+        if self.console().is_some() {
             if button == MouseButton::Left {
-                self.console.modal = ClientModal::Play;
+                self.open_console(false);
             }
             return Intent::None;
         }
@@ -162,8 +167,8 @@ impl Lobby {
                 None,
                 false,
             );
-        } else if self.console.modal == ClientModal::Console {
-            self.console.text.wheel(delta);
+        } else if let Some(menu) = self.menu_input.as_mut().filter(|m| m.visible()) {
+            menu.text.wheel(delta);
         } else if self.capture.is_some() && self.conflict.is_none() {
             self.capture_key(Some(if delta > 0. {
                 Key::WHEEL_UP
@@ -214,38 +219,41 @@ impl Lobby {
 
     fn console_key(&mut self, k: KeyCode, s: Option<&str>, ctrl: bool) -> Intent {
         use KeyCode::*;
+        let Some(menu) = &mut self.menu_input else {
+            return Intent::None;
+        };
         match k {
-            Escape | Backquote => {
-                self.console.modal = ClientModal::Play;
-                self.console.text.clear_input();
-            }
-            Tab => self
-                .console
-                .complete(self.maps.files(), &self.options.profile.data, None),
+            Escape | Backquote => self.open_console(false),
+            Tab => menu.text.complete(
+                ClientModal::Console,
+                self.maps.files(),
+                &self.options.profile.data,
+                None,
+            ),
             Enter | NumpadEnter => {
-                let raw = self.console.text.input;
+                let raw = menu.text.input;
                 if raw.is_empty() {
-                    self.console.modal = ClientModal::Play;
+                    self.open_console(false);
                 } else {
-                    self.console.text.remember(raw);
+                    menu.text.remember(raw);
                     if self.live.current_hub && Page::from_command(&raw) == Some(Page::HubMaps) {
                         self.table_command(Page::HubMaps, raw);
                         return Intent::None;
                     }
                     match client_command(&raw) {
                         Ok(Some(cmd)) => {
-                            self.console.modal = ClientModal::Play;
+                            self.open_console(false);
                             return cmd;
                         }
-                        Ok(None) if raw.trim() == "clear" => self.console.text.log.clear(),
-                        Ok(None) => self
-                            .console
+                        Ok(None) if raw.trim() == "clear" => menu.text.log.clear(),
+                        Ok(None) => menu
+                            .text
                             .message("Use map <name>, connect <ip:port>, disconnect or quit"),
-                        Err(e) => self.console.message(&e.to_string()),
+                        Err(e) => menu.text.message(&e.to_string()),
                     }
                 }
             }
-            _ => self.console.text.text_key(k, s, ctrl),
+            _ => menu.text.text_key(k, s, ctrl),
         }
         Intent::None
     }
@@ -305,8 +313,8 @@ impl Lobby {
         if self.dialog.is_some() {
             return;
         }
-        if self.console.modal == ClientModal::Console {
-            self.console.text.insert(s);
+        if let Some(menu) = self.menu_input.as_mut().filter(|m| m.visible()) {
+            menu.text.insert(s);
         } else {
             self.text_change(s, false);
         }
@@ -327,7 +335,7 @@ impl Lobby {
                 _ => Intent::None,
             };
         }
-        if self.console.modal == ClientModal::Console {
+        if self.console().is_some() {
             if ctrl && k == KeyH {
                 if let Err(e) = self.cycle_height(ClientModal::Console) {
                     self.error(e);

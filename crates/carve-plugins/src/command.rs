@@ -281,7 +281,8 @@ impl<'a> Command<'a> {
             repeat: None,
         }
     }
-    pub(super) fn repeat(&self) -> Option<bool> {
+    /// Distinguish a stage shortcut from its repeat/practice form.
+    pub fn repeat(&self) -> Option<bool> {
         self.repeat
     }
 }

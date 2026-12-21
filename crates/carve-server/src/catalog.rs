@@ -2,7 +2,38 @@
 use super::map_name;
 use anyhow::{Context, Result, ensure};
 use carve_net::valid_stem;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+/// Menu data only. Reading these summaries never opens a playable world,
+/// creates a database or migrates an older profile.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct LocalMapSummary {
+    pub tier: Option<u8>,
+    /// Unknown course, known linear course (zero), or stage count.
+    pub stages: Option<u16>,
+    pub bonuses: u16,
+    pub pr_ns: Option<u64>,
+}
+
+pub fn local_map_summaries(path: &Path) -> Result<BTreeMap<String, LocalMapSummary>> {
+    Ok(carve_db::local_library(path)?
+        .into_iter()
+        .map(|(name, data)| {
+            (
+                name,
+                LocalMapSummary {
+                    tier: data.tier,
+                    stages: data.stages,
+                    bonuses: data.bonuses,
+                    pr_ns: data.pr_ns,
+                },
+            )
+        })
+        .collect())
+}
 
 #[derive(Debug, Clone)]
 pub struct MapFile {
@@ -96,6 +127,56 @@ pub fn catalog(path: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_map_summaries_are_read_only_and_preserve_unknown_courses() -> Result<()> {
+        use carve_db::{AdminPort, BoardReader, MapTier, Sqlite, ZoneKind};
+        use std::fs;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-data");
+        fs::create_dir_all(&root)?;
+        let dir = root.join(format!("catalog-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("test.sqlite");
+        assert!(local_map_summaries(&path).is_err());
+        assert!(!path.exists());
+        let mut db = Sqlite::open(&path)?;
+        let id = db.map("Surf_Demo", 42)?;
+        db.set_tier(
+            id,
+            MapTier {
+                tier: Some(4),
+                provenance: "fixture".into(),
+            },
+        )?;
+        crate::common::add_course_on(&mut db, id)?;
+        assert_eq!(local_map_summaries(&path)?["surf_demo"].stages, Some(0));
+        let mut zones = db.zones(id)?;
+        let stage = zones
+            .iter_mut()
+            .find(|z| z.kind == ZoneKind::Checkpoint)
+            .context("checkpoint fixture")?;
+        stage.kind = ZoneKind::Stage;
+        stage.number = 2;
+        db.replace_zones(id, &zones)?;
+        db.map("unknown", 43)?;
+        let live = local_map_summaries(&path)?;
+        assert_eq!(
+            live["surf_demo"],
+            LocalMapSummary {
+                tier: Some(4),
+                stages: Some(2),
+                bonuses: 0,
+                pr_ns: None
+            }
+        );
+        assert_eq!(live["unknown"], LocalMapSummary::default());
+        drop(db);
+        let before = fs::read(&path)?;
+        assert_eq!(local_map_summaries(&path)?, live);
+        assert_eq!(fs::read(&path)?, before);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn exact_filenames_win_and_untrusted_paths_never_pass() -> Result<()> {
         let files = ["Surf_Sprint", "bhop_first", "surf_sprint"]

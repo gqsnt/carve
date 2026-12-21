@@ -1340,6 +1340,7 @@ impl Endpoint {
                 old.track != context.track
                     || old.style != context.style
                     || old.stage != context.stage
+                    || old.attempt != context.attempt
                     || old.invalid_prespeed != context.invalid_prespeed
                     || old.finish != context.finish
                     || !old.matches(&v)

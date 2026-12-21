@@ -144,7 +144,7 @@ fn run(db: carve_db::Sqlite, cin: bool) -> Result<()> {
     assert_eq!(g.ssj.serial, seen);
     // A seek produces a new SSJ generation without replacing the
     // selected recording. The same pointer drag can traverse all of them.
-    use crate::{input::InputOwner, render::hud::Scrub};
+    use crate::{input::InputOwner, interface::Scrub};
     g.controls.route(InputOwner::Watch);
     let focus = g.watch_meta().context("paused metadata")?.focus_epoch;
     let last = g.view.playback.unwrap().last;
@@ -480,7 +480,7 @@ fn delayed_local_replay_reclaims_play_after_chat_only_while_requested() -> Resul
         if cancelled {
             ui.request_camera(&g, Intent::typed("!spec off".try_into()?));
         }
-        assert_eq!(g.controls.owner, InputOwner::Play);
+        assert_eq!(g.controls.owner(), InputOwner::Play);
         g.view.view_epoch += 1;
         g.view.hud.watching = Some(carve_net::Watching {
             world: true,
@@ -497,7 +497,7 @@ fn delayed_local_replay_reclaims_play_after_chat_only_while_requested() -> Resul
         });
         ui.reconcile_camera(&mut g);
         assert_eq!(
-            g.controls.owner,
+            g.controls.owner(),
             if cancelled {
                 InputOwner::Play
             } else {

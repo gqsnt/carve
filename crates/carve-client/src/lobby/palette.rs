@@ -35,14 +35,12 @@ impl Lobby {
     pub fn accept_palette(&mut self) {
         if self.palette.take().is_some() {
             self.browse.close_palette();
-            self.hover = None;
-            self.hits.clear();
+            self.invalidate_geometry();
         }
     }
 
     pub fn palette(&mut self, resume: bool) {
-        self.hover = None;
-        self.hits.clear();
+        self.invalidate_geometry();
         self.edit = None;
         self.replace = false;
         self.palette = Some(Box::new(Palette {
@@ -163,8 +161,7 @@ impl Lobby {
                 if self.page == Page::Ranks {
                     self.request_table();
                 }
-                self.hover = None;
-                self.hits.clear();
+                self.invalidate_geometry();
                 if resume {
                     return Intent::Resume;
                 }

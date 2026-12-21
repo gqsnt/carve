@@ -4,7 +4,7 @@ mod callback;
 use crate::{config::Profile, lobby::Lobby, options::Options};
 use anyhow::{Context, Result, ensure};
 pub(crate) use callback::base;
-use carve_net::auth::{self, Claim, Ticket};
+use carve_net::auth::{self, Claim, IssuerPin as IssuerKey, Ticket};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -18,9 +18,22 @@ use std::{
 };
 
 const URL: &str = "https://auth.carve-rs.dev";
-const PIN: &str = "5c6fb4cb348fdeabd7cb9fb4a42f05305d123b957a878c1b225ca36b8c8e2412";
-const ISS: &str = "carve-rs.dev";
-const KID: &str = "k1";
+static PINNED: std::sync::LazyLock<[IssuerKey; 1]> = std::sync::LazyLock::new(|| {
+    [IssuerKey::new(
+        "carve-rs.dev",
+        "k1",
+        "5c6fb4cb348fdeabd7cb9fb4a42f05305d123b957a878c1b225ca36b8c8e2412",
+    )]
+});
+
+impl crate::config::ClientConfig {
+    pub(crate) fn issuer_keys(&self) -> &[IssuerKey] {
+        self.auth
+            .as_ref()
+            .map_or(PINNED.as_slice(), |auth| auth.issuer_keys.as_slice())
+    }
+}
+
 const AUD: &str = "carve";
 const FILE: &str = "steam.ticket";
 const POLL: Duration = Duration::from_millis(20);
@@ -36,8 +49,14 @@ impl Options {
         let claim = ticket.claim()?;
         let now = auth::now();
         ensure!(now < claim.exp, EXPIRED);
-        if path == Path::new(FILE) || claim.iss.as_str() == ISS {
-            ticket.verify_issued(PIN, ISS, KID, AUD, now)?;
+        // Preserve separate operator-provided non-Steam credentials.
+        // Renaming a Steam ticket or changing the URL never changes trust.
+        let keys = self.profile.data.issuer_keys();
+        if path.file_name().is_some_and(|name| name == FILE)
+            || claim.provider.as_str() == "steam"
+            || PINNED.iter().any(|k| k.iss == claim.iss.as_str())
+        {
+            ticket.verify_issued_keys(keys, AUD, now)?;
         }
         Ok(Some((ticket, claim)))
     }
@@ -134,7 +153,6 @@ struct Login {
 impl Login {
     fn start(
         profile: &Profile,
-        issuer: String,
         launch: impl FnOnce(String) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let path = profile
@@ -144,6 +162,9 @@ impl Login {
         let dir = path.parent().context("Missing profile folder")?.to_owned();
         let url = profile.data.auth_url.as_deref().unwrap_or(URL).to_owned();
         base(&url)?;
+        let keys = profile.data.issuer_keys();
+        IssuerKey::validate_set(keys)?;
+        let keys = keys.to_vec();
         let stop = Arc::new(Stop {
             cancelled: AtomicBool::new(false),
             deadline: Instant::now() + Duration::from_secs(180),
@@ -153,7 +174,7 @@ impl Login {
         let worker = thread::Builder::new()
             .name("carve-steam".into())
             .spawn(move || {
-                if let Err(e) = callback::listen(&url, &issuer, &dir, &token, launch, &tx) {
+                if let Err(e) = callback::listen(&url, &keys, &dir, &token, launch, &tx) {
                     let _ = tx.send(Err(e));
                 }
             })?;
@@ -266,11 +287,7 @@ impl Lobby {
             self.steam.sign_out(&mut self.options.profile)?;
             self.account_notice("Signed out");
         } else {
-            self.steam.login = Some(Login::start(
-                &self.options.profile,
-                PIN.into(),
-                callback::open,
-            )?);
+            self.steam.login = Some(Login::start(&self.options.profile, callback::open)?);
             self.note = None;
         }
         Ok(())
@@ -290,8 +307,7 @@ impl Lobby {
             && auth::now() >= claim.exp
         {
             self.steam.claim = None;
-            self.hits.clear();
-            self.hover = None;
+            self.invalidate_geometry();
             self.error(EXPIRED);
             changed = true;
         }
@@ -304,8 +320,7 @@ impl Lobby {
             Err(e) => login.cancel(&mut self.options.profile).and(Err(e)),
         };
         self.steam.login = None;
-        self.hits.clear();
-        self.hover = None;
+        self.invalidate_geometry();
         match result {
             Ok(claim) => {
                 self.steam.claim = Some(claim);

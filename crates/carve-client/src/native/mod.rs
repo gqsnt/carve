@@ -120,10 +120,27 @@ enum Screen {
     Game(Box<Play>),
 }
 impl Screen {
+    /// The screen carries GPU resources. Move input ownership exactly once
+    /// when the surface changes, including Game → Game and a Hub Leave.
+    fn replace(&mut self, mut next: Self, lobby: &mut Lobby) -> Self {
+        lobby.release();
+        lobby.invalidate_geometry();
+        if let Self::Game(previous) = self {
+            lobby.detach_console(&mut previous.ui);
+        }
+        next.attach(lobby);
+        std::mem::replace(self, next)
+    }
+    fn attach(&mut self, lobby: &mut Lobby) {
+        if let Self::Game(play) = self {
+            lobby.attach_console(&mut play.ui);
+        }
+    }
+
     fn modal(&self) -> ClientModal {
         match self {
             Self::Menu(_) => ClientModal::Lobby,
-            Self::Game(play) => play.ui.modal(),
+            Self::Game(play) => play.game.controls.modal(),
         }
     }
     fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) -> Result<()> {
@@ -187,7 +204,7 @@ struct Session {
     input_mode: ModalInput,
     cursor_hidden: bool,
     pointer: Pointer,
-    link_attempt: Option<u64>,
+    link_attempt: Option<carve_client::interface::ActionEpoch>,
     occluded: bool,
     last_tick: Instant,
     last_frame: Instant,
@@ -308,7 +325,7 @@ impl Session {
         el.listen_device_events(DeviceEvents::WhenFocused);
         let mut lobby = Lobby::new(o.clone());
         lobby.options.profile.background()?;
-        let screen = if o.path.is_some() && o.connect.is_none() {
+        let mut screen = if o.path.is_some() && o.connect.is_none() {
             let mut play = Box::new(Play::initial(
                 o,
                 &display.gpu,
@@ -325,6 +342,7 @@ impl Session {
         } else {
             Screen::menu(&display)?
         };
+        screen.attach(&mut lobby);
         let now = Instant::now();
         let pointer = if display
             .window
@@ -379,11 +397,11 @@ impl Session {
     fn invitation(&mut self, link: carve_client::link::Link) -> Result<()> {
         let resume = self.screen.modal() != ClientModal::Lobby;
         if let Screen::Game(p) = &mut self.screen {
-            self.link_attempt = Some(p.game.attempt());
-            p.ui.protection.cancel();
+            p.game.controls.cancel_confirmation();
             if resume {
                 self.lobby.overlay(p, Page::Home);
             }
+            self.link_attempt = Some(p.game.action_epoch());
         }
         let intent = self.lobby.invitation(link, resume);
         self.dirty = true;
@@ -411,7 +429,8 @@ impl Session {
             // for Drop here can leave the old runner active for several ticks.
             play.game.disconnect();
             play.report(&self.display.gpu);
-            self.screen = Screen::menu(&self.display)?;
+            let menu = Screen::menu(&self.display)?;
+            self.screen.replace(menu, &mut self.lobby);
         }
         Ok(())
     }
@@ -629,7 +648,7 @@ impl Session {
         if !self.focused {
             self.lobby.overlay(&mut play, Page::Home);
         }
-        self.screen = Screen::Game(play);
+        self.screen.replace(Screen::Game(play), &mut self.lobby);
         self.frame_period = frame_period(self.lobby.options.fps);
         self.last_tick = Instant::now();
         self.next_frame = self.last_tick;
@@ -695,7 +714,7 @@ impl Session {
                 .is_some_and(|s| s.place == carve_net::browse::Place::Lobby)
             {
                 let menu = Screen::menu(&self.display)?;
-                let Screen::Game(old) = std::mem::replace(&mut self.screen, menu) else {
+                let Screen::Game(old) = self.screen.replace(menu, &mut self.lobby) else {
                     anyhow::bail!("missing active scene")
                 };
                 let visitor = old.game.into_remote().context("missing Hub connection")?;
@@ -718,15 +737,10 @@ impl Session {
             if play.paused() {
                 play.advance_menu(&mut self.lobby);
             }
-            play.game.controls.confirm_practice_reclaim(
-                play.game.stance(),
-                play.ui.modal() == ClientModal::Play,
-                now,
-            );
-            play.ui
-                .protection
-                .score_state(play.game.controls.scores, play.game.view.world_epoch);
-            let action = play.ui.protection.poll_game(&play.game, now);
+            play.game
+                .controls
+                .confirm_practice_reclaim(play.game.stance(), now);
+            let action = play.game.poll_protection(now);
             if action != Intent::None {
                 return self.intent(action);
             }
@@ -823,7 +837,7 @@ impl Session {
         }
         let animate = matches!(self.screen, Screen::Game(_))
             || self.lobby.options.frames != 0
-            || self.lobby.console.text.scrolling();
+            || self.lobby.console().is_some_and(|pane| pane.scrolling());
         if let Some(error) = self.lobby.options.profile.save_error() {
             if let Screen::Game(p) = &mut self.screen {
                 p.ui.message(&error);
@@ -864,6 +878,7 @@ impl Session {
             Destroyed => return Ok(true),
             CloseRequested => intent = Intent::Quit,
             Resized(size) => {
+                self.lobby.invalidate_geometry();
                 self.display.resize(&mut self.screen, size)?;
                 self.next_frame = Instant::now();
                 self.requested = false;
@@ -873,13 +888,17 @@ impl Session {
                 self.requested = false;
             }
             Focused(focused) => {
-                if !focused && let Screen::Game(p) = &mut self.screen {
-                    p.ui.protection.cancel();
+                // Disarm held controls, confirmations and pending seeks
+                // before advancing the next simulation tick.
+                if !focused {
+                    self.focus(false);
                 }
                 if self.advance(Instant::now())? {
                     return Ok(true);
                 }
-                self.focus(focused);
+                if focused {
+                    self.focus(true);
+                }
                 self.next_frame = Instant::now();
             }
             RedrawRequested => {
@@ -944,14 +963,14 @@ impl Session {
         &mut self,
         mut intent: Intent,
         button_source: Option<carve_client::input::Button>,
-        confirmed: Option<(Intent, u64)>,
+        confirmed: Option<(Intent, carve_client::interface::ActionEpoch)>,
     ) -> Result<bool> {
         if let Screen::Game(p) = &mut self.screen {
             if let Some((expected, attempt)) = confirmed
                 && intent == expected
                 && self.lobby.dialog.is_none()
             {
-                if p.game.attempt() != attempt {
+                if p.game.action_epoch() != attempt {
                     self.lobby
                         .error("The run changed. Please select the action again.");
                     return Ok(false);
@@ -959,19 +978,17 @@ impl Session {
                 return self.intent(intent);
             }
             if intent.confirms_room_change(&p.game) {
-                p.ui.protection.cancel();
+                p.game.controls.cancel_confirmation();
                 if !p.paused() {
                     self.lobby.overlay(p, Page::Home);
                 }
                 self.lobby.accept_palette();
                 self.lobby
-                    .confirm(Confirm::Room(Box::new(intent), p.game.attempt()));
+                    .confirm(Confirm::Room(Box::new(intent), p.game.action_epoch()));
                 self.grab();
                 return Ok(false);
             }
-            intent =
-                p.ui.protection
-                    .request(&p.game, intent, button_source, Instant::now());
+            intent = p.game.request(intent, button_source, Instant::now());
         }
         self.intent(intent)
     }

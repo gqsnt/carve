@@ -105,6 +105,13 @@ impl Endpoint {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientAuth {
+    /// An explicit replacement for the bundled Steam issuer set.
+    pub issuer_keys: Vec<carve_net::auth::IssuerPin>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
@@ -122,6 +129,8 @@ pub struct ClientConfig {
     pub steam_autodiscovery: bool,
     pub auth_url: Option<String>,
     pub auth_ticket: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ClientAuth>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_hubs: BTreeMap<SocketAddr, Vec<String>>,
     pub fastdl: crate::fastdl::FastDl,
@@ -160,6 +169,7 @@ impl Default for ClientConfig {
             steam_autodiscovery: true,
             auth_url: None,
             auth_ticket: None,
+            auth: None,
             pinned_hubs: BTreeMap::new(),
             fastdl: Default::default(),
             video: Video::default(),
@@ -194,6 +204,7 @@ impl ClientConfig {
         self.chat.validate()?;
         ensure!((1..=20).contains(&self.ssj.jump), "SSJ jump must be 1–20");
         self.validate_pins()?;
+        carve_net::auth::IssuerPin::validate_set(self.issuer_keys())?;
         if let Some(url) = &self.auth_url {
             crate::steam::base(url)?;
         }
@@ -562,6 +573,44 @@ impl Profile {
 mod tests {
     use super::*;
     #[test]
+    fn issuer_pin_validation_is_explicit_and_absent_profiles_are_byte_stable() -> Result<()> {
+        let raw = "# local settings\nname = 'Player'\n[video]\nwidth = 1280\n";
+        let cfg: ClientConfig = toml::from_str(raw)?;
+        cfg.validate()?;
+        assert_eq!(cfg.issuer_keys()[0].kid, "k1");
+        assert_eq!(
+            cfg.issuer_keys()[0].pubkey_hex,
+            "5c6fb4cb348fdeabd7cb9fb4a42f05305d123b957a878c1b225ca36b8c8e2412"
+        );
+        assert_eq!(encode(&cfg, raw, &cfg)?, raw);
+        assert!(!toml::to_string_pretty(&cfg)?.contains("[auth"));
+        let key = carve_net::auth::Issuer::generate()?.public_key();
+        let entry = format!("{{iss='local', kid='k2', pubkey_hex='{key}'}}");
+        let profile = |list: &str| format!("{raw}[auth]\nissuer_keys=[{list}]\n");
+        let valid: ClientConfig = toml::from_str(&profile(&entry))?;
+        valid.validate()?;
+        assert_eq!(valid.issuer_keys().len(), 1);
+        assert_eq!(valid.issuer_keys()[0].kid, "k2");
+        assert_eq!(
+            toml::from_str::<ClientConfig>(&encode(&cfg, raw, &valid)?)?,
+            valid
+        );
+        for list in [
+            String::new(),
+            format!("{entry},{entry}"),
+            entry.replace(&key, "abc"),
+            entry.replace(&key, &"x".repeat(64)),
+            entry.replace(&key, &"0".repeat(64)),
+            entry.replace("local", "@local"),
+            entry.replace("k2", "  "),
+        ] {
+            let config: ClientConfig = toml::from_str(&profile(&list))?;
+            assert!(config.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn import_keeps_aliases_duplicate_jump_and_manual_comments() -> Result<()> {
         let raw = "# Personal setup\nname = 'air'\n[mouse]\nsensitivity = 2.0 # DPI\n";
         let old: ClientConfig = toml::from_str(raw)?;
@@ -749,7 +798,10 @@ y = 120
             profile.data.validate()?;
             let round: ClientConfig = toml::from_str(&toml::to_string(&profile.data)?)?;
             assert_eq!(round, profile.data);
-            assert_eq!(round.hud.options.cadence_ms, 50);
+            assert_eq!(
+                toml::Table::try_from(round.hud.options)?["cadence_ms"].as_integer(),
+                Some(50)
+            );
             assert!(round.hud.spectate_surf.show_vz);
             let binds = round.bindings()?;
             assert_eq!(binds.pairs(), profile.data.bindings()?.pairs());
@@ -773,17 +825,23 @@ y = 120
     fn hud_cadence_defaults_and_legacy_timer_steps_are_compatible() -> Result<()> {
         for line in [
             "",
+            "cadence_ms = 10",
             "cadence_ms = 50",
+            "cadence_ms = 100",
             "timer_step_ms = 10",
             "timer_step_ms = 50",
             "timer_step_ms = 100",
         ] {
             let options: HudOptions = toml::from_str(line)?;
-            assert_eq!(options.cadence_ms, 50);
+            assert_eq!(
+                toml::Table::try_from(options)?["cadence_ms"].as_integer(),
+                Some(50)
+            );
             let raw = format!("[hud]\n{line}\n");
             let cfg: ClientConfig = toml::from_str(&raw)?;
             cfg.validate()?;
             assert_eq!(cfg.hud.options, options);
+            assert_eq!(encode(&cfg, &raw, &cfg)?, raw);
             let mut next = cfg.clone();
             next.hud.bhop.show_vz = true;
             let round: ClientConfig = toml::from_str(&encode(&cfg, &raw, &next)?)?;

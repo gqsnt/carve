@@ -160,7 +160,7 @@ fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 
 pub(super) fn listen(
     base_url: &str,
-    issuer: &str,
+    keys: &[IssuerKey],
     dir: &Path,
     stop: &Stop,
     launch: impl FnOnce(String) -> Result<()>,
@@ -220,8 +220,7 @@ pub(super) fn listen(
             let cert = param(query, "cert")
                 .and_then(decode)
                 .context("Invalid Steam certificate")?;
-            let (ticket, claim) =
-                Ticket::from_issued(key, &cert, issuer, ISS, KID, AUD, auth::now())?;
+            let (ticket, claim) = Ticket::from_issued_keys(key, &cert, keys, AUD, auth::now())?;
             let (ack, done) = mpsc::channel();
             let stage = Stage::save(dir, ticket, claim, ack)?;
             tx.send(Ok(stage))

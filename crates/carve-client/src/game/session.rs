@@ -40,7 +40,7 @@ pub(crate) enum PoseClock {
     Snapshot(f32),
 }
 
-pub(crate) trait SessionLink: Send {
+pub(super) trait SessionLink: Send {
     fn send_input(&mut self, map: &Map, cmd: UserCmd) -> Result<InputFrame>;
     fn seek_ready(&self) -> bool;
     fn send_command(&mut self, line: &str) -> bool;

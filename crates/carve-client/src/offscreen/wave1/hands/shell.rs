@@ -388,9 +388,9 @@ fn wave2_shell_gallery() -> Result<()> {
     p.game.view.hud.wr_ns = Some(62_341_000_000);
     p.game.view.hud.pr_ns = Some(65_880_000_000);
     p.game.motion.snap(&p.game.view);
-    p.game.controls.scores = true;
+    p.game.controls.preview_scores(true);
     min = min.min(f.ink(&mut p, "scores", None)?);
-    p.game.controls.scores = false;
+    p.game.controls.preview_scores(false);
     min = min.min(chat(&mut p, &f)?);
     gpu.check()?;
     ensure!(

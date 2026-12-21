@@ -1,5 +1,8 @@
 use super::*;
+use crate::config::ClientAuth;
 use auth::Issuer;
+const ISS: &str = "carve-rs.dev";
+const KID: &str = "k1";
 use std::net::SocketAddr;
 
 #[test]
@@ -59,15 +62,26 @@ fn menu() -> Result<(Lobby, PathBuf)> {
 
 impl Browser {
     fn start(m: &mut Lobby, issuer: &Issuer) -> Result<Self> {
-        let (send, recv) = mpsc::channel();
-        m.steam.login = Some(Login::start(
-            &m.options.profile,
-            issuer.public_key(),
-            move |url| {
-                send.send(url)?;
+        Self::with_keys(m, vec![IssuerKey::new(ISS, KID, &issuer.public_key())])
+    }
+    fn with_keys(m: &mut Lobby, issuer_keys: Vec<IssuerKey>) -> Result<Self> {
+        let (tx, receipt) = mpsc::channel();
+        m.options.profile.update_with_receipt(
+            |cfg| {
+                cfg.auth = Some(ClientAuth { issuer_keys });
                 Ok(())
             },
-        )?);
+            Some(tx),
+        )?;
+        ensure!(
+            receipt.recv_timeout(Duration::from_secs(3))?,
+            "issuer profile failed"
+        );
+        let (send, recv) = mpsc::channel();
+        m.steam.login = Some(Login::start(&m.options.profile, move |url| {
+            send.send(url)?;
+            Ok(())
+        })?);
         let url = recv.recv_timeout(Duration::from_secs(3))?;
         let q = url
             .strip_prefix("http://127.0.0.1:8080/login?")
@@ -104,13 +118,25 @@ impl Browser {
         })
     }
     fn certificate(&self, issuer: &Issuer, expired: bool) -> Result<String> {
+        self.signed(issuer, ISS, KID, AUD, expired)
+    }
+    fn signed(
+        &self,
+        issuer: &Issuer,
+        iss: &str,
+        kid: &str,
+        aud: &str,
+        expired: bool,
+    ) -> Result<String> {
         let now = auth::now();
         let cert = issuer.issue(&Claim {
             account_id: 17,
             steam_id64: Some(5),
-            iss: ISS.try_into()?,
-            kid: KID.try_into()?,
-            aud: AUD.try_into()?,
+            iss: iss.try_into().map_err(|_| anyhow::anyhow!("test issuer"))?,
+            kid: kid.try_into().map_err(|_| anyhow::anyhow!("test key"))?,
+            aud: aud
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("test audience"))?,
             display_name: "Player <A&B>".try_into()?,
             provider: "steam".try_into()?,
             assurance: 1,
@@ -265,6 +291,84 @@ fn cancel_interrupts_a_partial_callback_and_expired_or_missing_profile_is_guest(
     assert_eq!(m.note.as_ref().map(|n| n.0.as_str()), Some(EXPIRED));
     assert!(!m.poll_steam());
     fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn rollover_overlap_and_removal_apply_to_loopback_and_saved_tickets() -> Result<()> {
+    let a = Issuer::generate()?;
+    let b = Issuer::generate()?;
+    let keys = vec![
+        IssuerKey::new(ISS, "k1", &a.public_key()),
+        IssuerKey::new(ISS, "k2", &b.public_key()),
+        IssuerKey::new("other.example", "k1", &b.public_key()),
+    ];
+    for (issuer, iss, kid) in [
+        (&a, ISS, "k1"),
+        (&b, ISS, "k2"),
+        (&b, "other.example", "k1"),
+    ] {
+        let (mut m, dir) = menu()?;
+        let browser = Browser::with_keys(&mut m, keys.clone())?;
+        let signed = browser.signed(issuer, iss, kid, AUD, false)?;
+        assert!(browser.callback(&mut m, &signed)?.contains("200 OK"));
+        let mut options = m.options.clone();
+        options.profile = Profile::load(Some(dir.join("client.toml")), true)?;
+        let (_, claim) = options.credential()?.context("persisted login")?;
+        assert_eq!((claim.iss.as_str(), claim.kid.as_str()), (iss, kid));
+        options
+            .profile
+            .data
+            .auth
+            .as_mut()
+            .unwrap()
+            .issuer_keys
+            .retain(|p| p.iss != iss || p.kid != kid);
+        assert!(options.credential().is_err());
+        assert!(options.ticket()?.is_none());
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn no_fallback_for_unlisted_pairs_wrong_audience_or_mismatched_signer() -> Result<()> {
+    let a = Issuer::generate()?;
+    let b = Issuer::generate()?;
+    let keys = vec![
+        IssuerKey::new(ISS, "k1", &a.public_key()),
+        IssuerKey::new(ISS, "k2", &b.public_key()),
+    ];
+    for (issuer, iss, kid, aud) in [
+        (&a, ISS, "k3", AUD),
+        (&a, ISS, "K1", AUD),
+        (&a, "other.example", "k1", AUD),
+        (&b, ISS, "k1", AUD),
+        (&a, ISS, "k1", "other"),
+    ] {
+        let (mut m, dir) = menu()?;
+        let browser = Browser::with_keys(&mut m, keys.clone())?;
+        let signed = browser.signed(issuer, iss, kid, aud, false)?;
+        assert!(
+            browser
+                .callback(&mut m, &signed)?
+                .contains("400 Bad Request")
+        );
+        assert!(!dir.join(FILE).exists() && m.steam.claim.is_none());
+        let ticket = issuer.mint_claims(
+            17,
+            "steam",
+            "Test",
+            kid,
+            aud,
+            auth::now() + 60,
+            (iss, Some(5)),
+        )?;
+        ticket.save(&dir.join(FILE))?;
+        m.options.profile.data.auth_ticket = Some(dir.join(FILE));
+        assert!(m.options.credential().is_err());
+        fs::remove_dir_all(dir)?;
+    }
     Ok(())
 }
 

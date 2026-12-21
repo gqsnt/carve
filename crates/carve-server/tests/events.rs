@@ -45,6 +45,27 @@ fn step(s: &mut Server, drive: bool) {
     assert_eq!((stats.errors, stats.overflows), (0, 0));
 }
 #[test]
+fn subject_card_only_publishes_the_current_running_attempt() -> Result<()> {
+    let mut s = world(1, TickRate::Hundred)?;
+    let serial = |s: &Server| s.course_context(0).unwrap().attempt;
+    assert_eq!(serial(&s), None);
+    let mut previous = None;
+    for _ in 0..2 {
+        for _ in 0..50 {
+            step(&mut s, true);
+        }
+        let runner = &s.session(0).unwrap().runner;
+        assert_eq!(runner.phase(), Phase::Running);
+        assert_eq!(serial(&s), Some(runner.attempt()));
+        assert_ne!(serial(&s), previous);
+        previous = serial(&s);
+        s.command(0, "!r")?;
+        assert_eq!(serial(&s), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn event_tick_allocation_gate() -> Result<()> {
     let mut s = world(N, TickRate::Hundred)?;
     for _ in 0..50 {

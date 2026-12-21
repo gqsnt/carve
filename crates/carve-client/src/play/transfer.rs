@@ -33,7 +33,7 @@ enum Source<'a> {
 impl Source<'_> {
     fn attempt(&self) -> u64 {
         match self {
-            Self::World(p) => p.game.attempt(),
+            Self::World(p) => p.game.local_generation(),
             Self::Lobby(..) => 0,
         }
     }

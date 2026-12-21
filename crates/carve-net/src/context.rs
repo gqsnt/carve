@@ -35,6 +35,8 @@ pub struct CourseContext {
     /// Zero is omitted on the wire and only matches the initial zero epoch.
     pub world_epoch: u32,
     pub view_epoch: u32,
+    /// Running attempt of this card's subject. Absent outside a run and on older peers.
+    pub attempt: Option<u64>,
 }
 
 const LIMIT: usize = Key::Context.cap();
@@ -125,6 +127,9 @@ impl CourseContext {
         if self.view_epoch != 0 {
             put(22, &self.view_epoch.to_le_bytes())?;
         }
+        if let Some(serial) = self.attempt {
+            put(23, &serial.to_le_bytes())?;
+        }
         Some(b.0.as_slice().into())
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -136,7 +141,7 @@ impl CourseContext {
             let tag = r.u8()?;
             let len = usize::from(r.u16()?);
             let data = r.take(len)?;
-            if !matches!(tag, 1..=19 | 21 | 22) {
+            if !matches!(tag, 1..=19 | 21..=23) {
                 continue;
             }
             let bit = 1 << tag;
@@ -168,6 +173,7 @@ impl CourseContext {
                 19 => x.historical = true,
                 21 => x.world_epoch = field.u32()?,
                 22 => x.view_epoch = field.u32()?,
+                23 => x.attempt = Some(field.u64()?),
                 _ => return None,
             }
             field.0.is_empty().then_some(())?;

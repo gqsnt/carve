@@ -16,7 +16,7 @@ use std::{
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Confirm {
-    Room(Box<Intent>, u64),
+    Room(Box<Intent>, crate::interface::ActionEpoch),
     Bindings,
     Checkpoints,
 }
@@ -170,8 +170,7 @@ impl SystemDialog {
 
 impl Lobby {
     pub fn set_dialog(&mut self, dialog: Option<SystemDialog>) {
-        self.hits.clear();
-        self.hover = None;
+        self.invalidate_geometry();
         self.drag = None;
         self.last_click = None;
         self.dialog = dialog;
@@ -312,15 +311,14 @@ impl Lobby {
                 } else {
                     "Cancelling…".into()
                 };
-                self.hits.clear();
-                self.hover = None;
-                return Ok(Intent::CancelLoad(*scope));
+                let cancel = Intent::CancelLoad(*scope);
+                self.invalidate_geometry();
+                return Ok(cancel);
             }
             MapIssue(details) if action == Action::Details => {
                 details.expanded ^= true;
                 details.scroll = Scroll::default();
-                self.hits.clear();
-                self.hover = None;
+                self.invalidate_geometry();
                 return Ok(Intent::None);
             }
             MapIssue(details) if action == Action::CopyDetails && details.expanded => {
@@ -334,7 +332,7 @@ impl Lobby {
             Invite { resume: true, .. } if back => Intent::Resume,
             Confirm(super::Confirm::Room(intent, _)) if yes => **intent,
             Confirm(super::Confirm::Checkpoints) if yes => {
-                Intent::Panel(Text::from("!clearsaves")?)
+                Intent::panel(Text::from("!clearsaves")?)
             }
             Confirm(super::Confirm::Bindings) if yes => {
                 self.set_dialog(None);

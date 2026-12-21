@@ -2,7 +2,7 @@
 //! One transform per HUD group keeps lettering proportional when resized.
 use serde::{Deserialize, Serialize};
 
-use super::{ClientModal, HudView, Intent};
+use super::{HudView, Intent};
 use crate::config::{ModeHud, Profile, SafeZone};
 use carve_sim::Mode;
 use winit::keyboard::KeyCode;
@@ -193,6 +193,9 @@ impl StudioButton {
 }
 
 impl Studio {
+    pub(super) fn active(&self) -> bool {
+        self.target.is_some()
+    }
     pub(crate) fn mode(&self) -> Option<Mode> {
         self.target.map(|(mode, _)| mode)
     }
@@ -363,7 +366,6 @@ impl super::Interface {
         if self.in_studio() {
             return;
         }
-        self.modal = ClientModal::Studio;
         self.studio = Studio {
             target: Some((self.mode, self.watching)),
             previous: self.hud_view,
@@ -450,7 +452,6 @@ impl super::Interface {
                 self.studio.previous
             };
             self.studio = Default::default();
-            self.modal = ClientModal::Play;
             self.resolve_hud();
         }
     }

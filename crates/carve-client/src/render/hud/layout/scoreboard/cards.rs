@@ -3,7 +3,7 @@ use carve_net::{MapTimerKind, MapVote, tools::Tools};
 
 const GAP: f32 = 12.;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub(super) struct CardHits {
     pub follow: Option<[f32; 4]>,
     pub election_id: u32,
@@ -126,79 +126,72 @@ fn stamp(time: Option<u64>) -> ArrayString<256> {
     time.map_or_else(|| label!("—"), |ns| telemetry::clock(ns, None))
 }
 
-fn banner_height(g: &Game) -> (f32, bool, Option<MapVote>) {
-    if g.view.hud.map_timer.kind == MapTimerKind::Overtime {
-        return (84., true, None);
-    }
-    if let Some(vote) = g.vote_prompt() {
-        return (42. + 26. * f32::from(vote.count), false, Some(vote));
-    }
-    (0., false, None)
+/// Build the stack and scale the interactive surfaces once. All button
+/// backgrounds are submitted at these final bounds and the very same values
+/// are returned for hit testing. Only the text inside them still needs scaling.
+struct CardLayout {
+    stack: Stack,
+    hits: CardHits,
+    vote: Option<MapVote>,
 }
 
-pub(super) fn card_hits(size: [f32; 2], g: &Game, ui: &Interface) -> CardHits {
-    let s = g.view.hud;
-    let staged = s.stages > 1;
-    let cp = s.watching.is_none() && s.phase == Phase::Practice && s.saved > 0;
-    let noclip = g.view.player.mode == MoveMode::Noclip;
-    let last = ui.finish.last.filter(|_| s.watching.is_none());
-    let (banner, follow_ch, vote) = banner_height(g);
-    let stack = Stack::new(
-        size,
-        staged,
-        banner,
-        cp,
-        noclip,
-        last.map_or(0., |f| f.height(true)),
-    );
-    let mut hits = CardHits::default();
-    if follow_ch {
+impl CardLayout {
+    fn build(size: [f32; 2], g: &Game, last: f32, vote: Option<MapVote>) -> Self {
+        let s = g.view.hud;
+        let follow = s.map_timer.kind == MapTimerKind::Overtime;
+        let vote = if follow { None } else { vote };
+        let banner = if follow {
+            84.
+        } else {
+            vote.map_or(0., |v| 42. + 26. * f32::from(v.count))
+        };
+        let stack = Stack::new(
+            size,
+            s.stages > 1,
+            banner,
+            s.watching.is_none() && s.phase == Phase::Practice && s.saved > 0,
+            g.view.player.mode == MoveMode::Noclip,
+            last,
+        );
+        let mut hits = CardHits::default();
         let [x, y, w, _] = stack.banner_rect();
-        let end = x + w - 16.;
-        hits.follow = Some(stack.map_rect([end - 76., y + 43., 76., 28.]));
-    } else if let Some(v) = vote {
-        hits.election_id = v.election_id;
-        hits.vote_extend = v.extend;
-        let [x, y, w, _] = stack.banner_rect();
-        let left = x + 16.;
-        for (i, slot) in hits
-            .votes
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(v.count).min(5))
-        {
-            let ry = y + 36. + i as f32 * 26.;
-            *slot = Some(stack.map_rect([left, ry, w - 32., 22.]));
+        if follow {
+            hits.follow = Some(stack.map_rect([x + w - 92., y + 43., 76., 28.]));
+        } else if let Some(v) = vote {
+            hits.election_id = v.election_id;
+            hits.vote_extend = v.extend;
+            for (i, slot) in hits.votes.iter_mut().take(usize::from(v.count)).enumerate() {
+                *slot = Some(stack.map_rect([x + 16., y + 36. + i as f32 * 26., w - 32., 22.]));
+            }
         }
+        Self { stack, hits, vote }
     }
-    hits
 }
 
 impl Canvas<'_> {
-    pub(super) fn score_cards(&mut self, g: &Game, ui: &Interface) {
-        let s = g.view.hud;
-        let staged = s.stages > 1;
-        let cp = s.watching.is_none() && s.phase == Phase::Practice && s.saved > 0;
-        let noclip = g.view.player.mode == MoveMode::Noclip;
-        let last = ui.finish.last.filter(|_| s.watching.is_none());
-        let (banner, follow_ch, vote) = banner_height(g);
-        let stack = Stack::new(
+    pub(super) fn score_cards(&mut self, g: &Game, ui: &Interface) -> CardHits {
+        let last = ui.finish.last.filter(|_| g.view.hud.watching.is_none());
+        let layout = CardLayout::build(
             self.size,
-            staged,
-            banner,
-            cp,
-            noclip,
+            g,
             last.map_or(0., |f| f.height(true)),
+            g.vote_prompt(),
         );
+        let stack = layout.stack;
         let start = self.data.len();
         self.map_info(g, stack);
-        if follow_ch {
+        if layout.hits.follow.is_some() {
             self.follow_card(g, stack.banner_rect());
-        } else if let Some(v) = vote {
+        } else if let Some(v) = layout.vote {
             self.vote_card(g, v, stack.banner_rect());
         }
-        if cp {
-            self.checkpoint_card(g, ui, stack.checkpoint(), noclip);
+        if stack.cp > 0. {
+            self.checkpoint_card(
+                g,
+                ui,
+                stack.checkpoint(),
+                g.view.player.mode == MoveMode::Noclip,
+            );
         }
         if let Some(f) = last {
             self.finish_card(g.mode(), f, stack.result(), true);
@@ -206,6 +199,8 @@ impl Canvas<'_> {
         if stack.scale < 1. {
             self.shrink_panel(start, [stack.x, stack.top], stack.scale);
         }
+        self.card_buttons(&layout, g.controls.score_cursor());
+        layout.hits
     }
 
     fn map_info(&mut self, g: &Game, stack: Stack) {
@@ -360,16 +355,6 @@ impl Canvas<'_> {
             y + 57.,
             PAPER,
         );
-        let btn = [end - 76., y + 43., 76., 28.];
-        let unlocked = g.controls.score_cursor();
-        self.rect(btn, 6., if unlocked { [20, 74, 72, 255] } else { KEY });
-        self.center(
-            Small,
-            if unlocked { "Follow" } else { "!follow" },
-            btn[0] + btn[2] * 0.5,
-            btn[1] + btn[3] * 0.5,
-            if unlocked { MINT } else { PAPER },
-        );
     }
 
     fn vote_card(&mut self, g: &Game, vote: MapVote, rect: [f32; 4]) {
@@ -389,14 +374,38 @@ impl Canvas<'_> {
             label!("{}s · !1–!{}", vote.seconds_left, vote.count)
         };
         self.right(Small, &hint, end, y + 20., SUB);
-        for i in 0..usize::from(vote.count).min(5) {
-            let ry = y + 36. + i as f32 * 26.;
+    }
+
+    fn card_buttons(&mut self, layout: &CardLayout, unlocked: bool) {
+        let scale = layout.stack.scale;
+        if let Some(btn) = layout.hits.follow {
+            self.rect(
+                btn,
+                6. * scale,
+                if unlocked { [20, 74, 72, 255] } else { KEY },
+            );
+            let center = [btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5];
+            let start = self.data.len();
+            self.center(
+                Small,
+                if unlocked { "Follow" } else { "!follow" },
+                center[0],
+                center[1],
+                if unlocked { MINT } else { PAPER },
+            );
+            self.shrink_panel(start, center, scale);
+        }
+        let Some(vote) = &layout.vote else { return };
+        for (i, &rect) in layout.hits.votes.iter().flatten().enumerate() {
+            let [left, ry, width, _] = rect;
+            let end = left + width / scale;
             let chosen = vote.my_vote == (i + 1) as u8;
             self.rect(
-                [left, ry, w - 32., 22.],
-                5.,
+                rect,
+                5. * scale,
                 if chosen { [18, 58, 65, 255] } else { DARK },
             );
+            let start = self.data.len();
             let key = label!("!{}", i + 1);
             self.rect([left + 4., ry + 3., 24., 16.], 3., KEY);
             self.center(Small, &key, left + 16., ry + 11., PAPER);
@@ -405,7 +414,7 @@ impl Canvas<'_> {
             let cw = self.width(Small, &count) + 12.;
             self.text(
                 Small,
-                self.fit(Small, &opt.label, (w - 72. - cw).max(40.)),
+                self.fit(Small, &opt.label, (width / scale - 40. - cw).max(40.)),
                 left + 35.,
                 ry + 11.,
                 if chosen { MINT } else { PAPER },
@@ -417,6 +426,7 @@ impl Canvas<'_> {
                 ry + 11.,
                 if opt.votes > 0 { MINT } else { SUB },
             );
+            self.shrink_panel(start, [left, ry], scale);
         }
     }
 
@@ -545,4 +555,159 @@ fn three_card_stack_uses_real_heights_with_clear_center_and_bottom() {
             }
         }
     }
+}
+
+#[test]
+fn submitted_card_surfaces_and_clicks_share_pixels_and_expire_together() -> anyhow::Result<()> {
+    use crate::{
+        interface::Intent,
+        render::hud::{Atlas, FrameGeometry, LIMIT, overlay_scale},
+    };
+    use carve_net::Text;
+    let mut g = Game::local(
+        crate::test_level::cinema(carve_db::Sqlite::memory()?)?,
+        Default::default(),
+    )?;
+    g.view.world_epoch = 9;
+    g.view.hud.stages = 5;
+    g.view.hud.phase = Phase::Practice;
+    g.view.hud.saved = 3;
+    g.view.player.mode = MoveMode::Noclip;
+    g.controls.preview_scores(true);
+    g.controls.unlock_scores();
+    let mut ui = Interface::default();
+    let mut data = Vec::with_capacity(LIMIT);
+    for (size, multiplier) in [
+        ([800, 450], 1.25),
+        ([1280, 720], 0.8),
+        ([1920, 1080], 1.0),
+        ([1920, 1080], 1.5),
+        ([3440, 1440], 1.15),
+    ] {
+        let [w, h] = size;
+        ui.mode_hud.scale = multiplier;
+        let scale = overlay_scale(w, h, multiplier);
+        let atlas = Atlas::new(scale, false)?;
+        for (stage, count, follow) in [
+            (true, 2, false),
+            (false, 5, false),
+            (false, 5, true),
+            (false, 0, false),
+        ] {
+            let vote = MapVote {
+                election_id: 17,
+                extend: stage,
+                seconds_left: 19,
+                my_vote: 1,
+                count,
+                options: Default::default(),
+            };
+            g.test_vote = (count > 0).then_some(vote);
+            g.view.hud.map_timer.kind = if follow {
+                MapTimerKind::Overtime
+            } else {
+                MapTimerKind::Vote
+            };
+            let mut dropped = 0;
+            let mut frame = FrameGeometry::new(size, &g, &ui);
+            let mut previous = None;
+            let original_page = g.controls.score_page();
+            for _ in 0..2 {
+                data.clear();
+                Canvas {
+                    dropped: &mut dropped,
+                    halo: true,
+                    field: None,
+                    a: &atlas,
+                    data: &mut data,
+                    size: [w as f32 / scale, h as f32 / scale],
+                }
+                .layout(&g, &ui, &mut frame);
+                assert_eq!(dropped, 0);
+                assert_eq!(g.controls.score_page(), original_page);
+                let bytes = bytemuck::cast_slice::<_, u8>(&data);
+                if let Some(first) = &previous {
+                    assert_eq!(first, bytes);
+                }
+                previous = Some(bytes.to_vec());
+            }
+            ui.submitted(&frame, &g, size);
+            let hits = frame.scores.as_ref().unwrap().cards;
+            assert_eq!(hits.follow.is_some(), follow);
+            assert_eq!(
+                hits.votes.iter().flatten().count(),
+                if follow { 0 } else { usize::from(count) }
+            );
+            for (i, &[x, y, bw, bh]) in hits
+                .follow
+                .iter()
+                .chain(hits.votes.iter().flatten())
+                .enumerate()
+            {
+                let physical = [
+                    (x + bw * 0.5) * scale,
+                    (y + bh * 0.5) * scale,
+                    bw * scale,
+                    bh * scale,
+                ];
+                // Check the actual submitted rectangle, including pixel scale.
+                assert_eq!(data.iter().filter(|q| q.rect == physical).count(), 1);
+                let expected = if follow {
+                    Intent::command(Text::from("!follow")?)
+                } else {
+                    Intent::command(
+                        Text::from(&format!(
+                            "!vote {} {} 17",
+                            if stage { "extend" } else { "map" },
+                            i + 1
+                        ))
+                        .unwrap(),
+                    )
+                };
+                let point = [x + bw * 0.5, y + bh * 0.5];
+                for at in [[x, y], point, [x + bw - 0.01, y + bh - 0.01]] {
+                    assert_eq!(ui.score_click(&mut g, size, at), expected);
+                }
+                for at in [[x + bw, y], [x, y + bh], [x - 0.01, y], [x, y - 0.01]] {
+                    assert_eq!(ui.score_click(&mut g, size, at), Intent::None);
+                }
+                assert_eq!(ui.score_click(&mut g, [w + 1, h], point), Intent::None);
+                g.view.world_epoch += 1;
+                assert_eq!(ui.score_click(&mut g, size, point), Intent::None);
+                g.view.world_epoch -= 1;
+                g.view.view_epoch += 1;
+                assert_eq!(ui.score_click(&mut g, size, point), Intent::None);
+                g.view.view_epoch -= 1;
+                if follow {
+                    g.view.hud.map_timer.kind = MapTimerKind::Active;
+                    assert_eq!(ui.score_click(&mut g, size, point), Intent::None);
+                    g.view.hud.map_timer.kind = MapTimerKind::Overtime;
+                } else {
+                    for replaced in [
+                        None,
+                        Some(MapVote {
+                            election_id: 18,
+                            ..vote
+                        }),
+                        Some(MapVote {
+                            extend: !stage,
+                            ..vote
+                        }),
+                    ] {
+                        g.test_vote = replaced;
+                        assert_eq!(ui.score_click(&mut g, size, point), Intent::None);
+                    }
+                    g.test_vote = Some(vote);
+                }
+            }
+        }
+        let stale = ui.frame.clone();
+        ui.open(&mut g, ClientModal::Console);
+        ui.open(&mut g, ClientModal::Play);
+        g.controls.preview_scores(true);
+        g.controls.unlock_scores();
+        ui.submitted(&stale, &g, size);
+        assert!(!ui.frame_current(&g, size));
+    }
+    Ok(())
 }

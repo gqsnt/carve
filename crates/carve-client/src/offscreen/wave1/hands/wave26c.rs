@@ -177,7 +177,7 @@ fn instrument(p: &mut Play, base: View, kind: &str) -> Result<()> {
     let surf = p.game.mode() == Mode::Surf;
     p.game.test_meta = None;
     p.game.test_tools = None;
-    p.game.controls.scores = false;
+    p.game.controls.preview_scores(false);
     p.game.view = base;
     feel::setup_card(p)?;
     if matches!(kind, "live" | "replay") {
@@ -375,7 +375,7 @@ fn modes(f: &Frame<'_>, p: &mut Play, o: &Options, base: View, mode: &str) -> Re
         if practice {
             result(p, "practice")?;
         }
-        p.game.controls.scores = true;
+        p.game.controls.preview_scores(true);
         let mut board = None;
         for (view, tag) in [
             (HudView::Clean, "clean-tab"),
@@ -396,7 +396,7 @@ fn modes(f: &Frame<'_>, p: &mut Play, o: &Options, base: View, mode: &str) -> Re
                 board = Some(bytes.to_vec());
             }
         }
-        p.game.controls.scores = false;
+        p.game.controls.preview_scores(false);
         if kind == "run" && mode == "bhop" {
             p.ui.open(&mut p.game, ClientModal::Chat);
             f.check(p, "ssj-chat", None)?;
@@ -417,9 +417,10 @@ fn modes(f: &Frame<'_>, p: &mut Play, o: &Options, base: View, mode: &str) -> Re
             let target = &f.target;
             f.gpu
                 .wait(p.draw(f.gpu, &target.color, &target.depth, None)?)?;
-            let [x, y, w, h] = p.hud.boxes[Region::Speed as usize];
+            let [x, y, w, h] = p.ui.frame.boxes[Region::Speed as usize];
             let at = [x + w * 0.5, y + h * 0.5];
-            p.ui.studio.press(&p.hud.boxes, p.ui.mode_hud.layout, at);
+            p.ui.studio
+                .press(&p.ui.frame.boxes, p.ui.mode_hud.layout, at);
             p.ui.studio_drag(p.hud.logical, [at[0] + 7., at[1]]);
             assert!(p.ui.studio.snapped);
             f.check(p, &format!("{mode}-{kind}-studio"), None)?;
@@ -501,15 +502,12 @@ fn clean_interactions() -> Result<()> {
     small.check(&mut p, "deferred-clean", None)?;
     assert_eq!(p.hud.logical, logical);
     let at = Instant::now();
-    let request = Intent::Command("!spec wr".try_into()?);
-    assert_eq!(
-        p.ui.protection.request(&p.game, request, None, at),
-        Intent::None
-    );
-    assert_eq!(p.ui.protection.prompt(at), Some(Confirmation::Repeat));
+    let request = Intent::command("!spec wr".try_into()?);
+    assert_eq!(p.game.request(request, None, at), Intent::None);
+    assert_eq!(p.game.controls.confirmation(at), Some(Confirmation::Repeat));
     small.check(&mut p, "clean-repeat", None)?;
     assert_ne!(p.hud.logical, logical);
-    p.ui.protection.cancel();
+    p.game.controls.cancel_confirmation();
     p.resize(&gpu, wide.size)?;
     wide.check(&mut p, "editor-before-clean", None)?;
     assert_ne!(p.hud.logical, logical);

@@ -24,6 +24,49 @@ pub struct IssuerKey {
     pub revoked: Vec<i64>,
 }
 
+/// Public client trust only. Revocations and account admission stay in
+/// the server's Policy.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuerPin {
+    pub iss: String,
+    pub kid: String,
+    pub pubkey_hex: String,
+}
+
+impl IssuerPin {
+    pub fn new(iss: &str, kid: &str, key: &str) -> Self {
+        Self {
+            iss: iss.to_owned(),
+            kid: kid.to_owned(),
+            pubkey_hex: key.to_owned(),
+        }
+    }
+
+    pub fn validate_set(keys: &[Self]) -> Result<()> {
+        ensure!(
+            (1..=64).contains(&keys.len()),
+            "expected 1 to 64 issuer keys"
+        );
+        validate_keys(
+            keys.iter()
+                .map(|k| (k.iss.as_str(), k.kid.as_str(), k.pubkey_hex.as_str())),
+        )
+    }
+}
+
+fn validate_keys<'a>(keys: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Result<()> {
+    let mut pairs = std::collections::BTreeSet::new();
+    for (iss, kid, key) in keys {
+        ensure!(
+            label(iss, 64) && !iss.starts_with('@') && label(kid, 32) && pairs.insert((iss, kid)),
+            "invalid or duplicate (issuer,kid)"
+        );
+        verifier(key)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
@@ -89,18 +132,7 @@ impl Policy {
         );
         ensure!(self.max_ttl_seconds > 0, "max_ttl_seconds must be positive");
         ensure!(self.keys.len() <= 64, "too many issuer keys");
-        let mut pairs = std::collections::BTreeSet::new();
-        for (iss, kid, key, _) in self.trusted() {
-            ensure!(
-                label(iss, 64)
-                    && !iss.starts_with('@')
-                    && label(kid, 32)
-                    && pairs.insert((iss, kid)),
-                "invalid or duplicate (issuer,kid)"
-            );
-            verifier(key)?;
-        }
-        Ok(())
+        validate_keys(self.trusted().map(|(iss, kid, key, _)| (iss, kid, key)))
     }
     fn trusted(&self) -> impl Iterator<Item = (&str, &str, &str, &[i64])> {
         (!self.issuer.is_empty())
@@ -469,15 +501,29 @@ impl Ticket {
         expected_aud: &str,
         now: u64,
     ) -> Result<(Self, Claim)> {
-        let cert = ArrayVec::try_from(cert).map_err(|_| anyhow::anyhow!("certificate too long"))?;
-        let ticket = Self { key, cert };
-        let claim = ticket.verify_issued(
-            trusted_issuer_hex,
-            expected_iss,
-            expected_kid,
+        Self::from_issued_keys(
+            key,
+            cert,
+            &[IssuerPin::new(
+                expected_iss,
+                expected_kid,
+                trusted_issuer_hex,
+            )],
             expected_aud,
             now,
-        )?;
+        )
+    }
+
+    pub fn from_issued_keys(
+        key: SigningKey,
+        cert: &[u8],
+        keys: &[IssuerPin],
+        expected_aud: &str,
+        now: u64,
+    ) -> Result<(Self, Claim)> {
+        let cert = ArrayVec::try_from(cert).map_err(|_| anyhow::anyhow!("certificate too long"))?;
+        let ticket = Self { key, cert };
+        let claim = ticket.verify_issued_keys(keys, expected_aud, now)?;
         Ok((ticket, claim))
     }
 
@@ -489,18 +535,40 @@ impl Ticket {
         expected_aud: &str,
         now: u64,
     ) -> Result<Claim> {
+        self.verify_issued_keys(
+            &[IssuerPin::new(
+                expected_iss,
+                expected_kid,
+                trusted_issuer_hex,
+            )],
+            expected_aud,
+            now,
+        )
+    }
+
+    /// The unverified labels only select the pin. A failed verification
+    /// never retries another key, including another key of the same issuer.
+    pub fn verify_issued_keys(
+        &self,
+        keys: &[IssuerPin],
+        expected_aud: &str,
+        now: u64,
+    ) -> Result<Claim> {
+        IssuerPin::validate_set(keys)?;
         let claim = self.claim()?;
+        let pin = keys
+            .iter()
+            .find(|k| k.iss == claim.iss.as_str() && k.kid == claim.kid.as_str())
+            .context("untrusted issuer or key id")?;
         let (body, signature) = self
             .cert
             .split_last_chunk::<64>()
             .context("missing signature")?;
-        verifier(trusted_issuer_hex)?
+        verifier(&pin.pubkey_hex)?
             .verify_strict(body, &Signature::from_bytes(signature))
             .context("invalid issuer signature")?;
         ensure!(
-            claim.iss.as_str() == expected_iss
-                && claim.kid.as_str() == expected_kid
-                && claim.aud.as_str() == expected_aud
+            claim.aud.as_str() == expected_aud
                 && claim.provider.as_str() == "steam"
                 && claim.assurance >= 1,
             "unexpected Steam certificate claims"

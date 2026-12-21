@@ -28,14 +28,22 @@ fn discarded_frame_keeps_live_selection_and_click_targets() -> Result<()> {
             halo: false,
             field: None,
         }
-        .pages(&mut out.begin(&m));
+        .pages(&mut out.begin(&m, size.map(|x| x as u32), None));
         assert!(!data.is_empty() && out.hits.len() > 1);
         assert_eq!((m.selected, m.offset), (100, 99));
         assert_eq!(m.hits.len(), 1);
         assert_eq!(m.hits[0].action, Action::Resume);
     }
-    out.publish(&mut m);
+    assert!(!m.submitted(&out, [1280, 720], None));
+    assert_eq!(m.hits[0].action, Action::Resume);
+    assert!(m.submitted(&out, [1920, 1080], None));
     assert!(m.selected < m.count() && m.offset <= m.selected && m.hits.len() > 1);
+    m.open(Page::Home);
+    assert!(!m.submitted(&out, [1920, 1080], None));
+    assert!(m.hits.is_empty());
+    let _ = out.begin(&m, [1920, 1080], None);
+    m.set_dialog(None);
+    assert!(!m.submitted(&out, [1920, 1080], None));
     Ok(())
 }
 
@@ -80,8 +88,8 @@ fn hit_targets_match_visible_channels_and_follow_directory_updates() -> Result<(
             halo: false,
             field: None,
         }
-        .pages(&mut layout.begin(m));
-        layout.publish(m);
+        .pages(&mut layout.begin(m, [1280, 720], None));
+        assert!(m.submitted(&layout, [1280, 720], None));
     };
     let click = |m: &mut Lobby, action| {
         let [x, y, w, h] = m.hits.iter().find(|r| r.action == action).unwrap().bounds;
@@ -216,15 +224,15 @@ fn keyboard_mouse_and_palette_use_the_visible_sheet() -> Result<()> {
             halo: false,
             field: None,
         }
-        .pages(&mut layout.begin(m));
-        layout.publish(m);
+        .pages(&mut layout.begin(m, [1280, 720], None));
+        assert!(m.submitted(&layout, [1280, 720], None));
     };
     let click = |m: &mut Lobby, action| {
         let [x, y, w, h] = m.hits.iter().find(|r| r.action == action).unwrap().bounds;
         m.pointer(x + w * 0.5, y + h * 0.5);
         m.click(MouseButton::Left)
     };
-    let cmd = |s: &str| Intent::Command(Text::from(s).unwrap());
+    let cmd = |s: &str| Intent::command(Text::from(s).unwrap());
     draw(&mut m);
     assert_eq!(
         click(&mut m, Action::Choose(1)),
@@ -400,8 +408,8 @@ fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Resu
                 halo: false,
                 field: None,
             }
-            .pages(&mut layout.begin(&m));
-            layout.publish(&mut m);
+            .pages(&mut layout.begin(&m, [1280, 720], None));
+            assert!(m.submitted(&layout, [1280, 720], None));
             let area = Area::new(size);
             let palette = m.hits.iter().find(|h| h.action == Action::Palette).unwrap();
             assert_eq!(
@@ -492,8 +500,8 @@ fn workspace_exposes_room_actions_only_to_members_and_keeps_public_actions() -> 
             halo: false,
             field: None,
         }
-        .pages(&mut layout.begin(m));
-        layout.publish(m);
+        .pages(&mut layout.begin(m, [1280, 720], None));
+        assert!(m.submitted(&layout, [1280, 720], None));
         assert!(data.len() < LIMIT);
     };
     let has = |m: &Lobby, a| m.hits.iter().any(|h| h.action == a);
@@ -568,12 +576,18 @@ fn workspace_exposes_room_actions_only_to_members_and_keeps_public_actions() -> 
                     Intent::Browse(Ask::Leave)
                 );
                 let change = Intent::Browse(Ask::Solo(map));
-                m.confirm(crate::lobby::Confirm::Room(Box::new(change), 1));
+                m.confirm(crate::lobby::Confirm::Room(
+                    Box::new(change),
+                    Default::default(),
+                ));
                 draw(&mut m);
                 assert_eq!(m.hits.len(), 2);
                 assert_eq!(m.key(Escape, None, false), Intent::None);
                 assert!(m.dialog.is_none());
-                m.confirm(crate::lobby::Confirm::Room(Box::new(change), 1));
+                m.confirm(crate::lobby::Confirm::Room(
+                    Box::new(change),
+                    Default::default(),
+                ));
                 assert_eq!(m.key(Enter, None, false), change);
             }
         }
@@ -615,7 +629,7 @@ fn compact_tools_are_standalone_virtualized_and_use_only_visible_hits() -> Resul
     let atlas = Atlas::new(1., false)?;
     let mut data = Vec::with_capacity(LIMIT);
     let mut layout = MenuOutput::default();
-    let panel = |s| Intent::Panel(Text::from(s).unwrap());
+    let panel = |s| Intent::panel(Text::from(s).unwrap());
     for size in [[925., 570.], [1440., 918.], [2340., 995.]] {
         let mut draw = |m: &mut Lobby| {
             let paint = |m: &mut Lobby, data: &mut Vec<_>, layout: &mut MenuOutput| {
@@ -628,8 +642,8 @@ fn compact_tools_are_standalone_virtualized_and_use_only_visible_hits() -> Resul
                     halo: false,
                     field: None,
                 }
-                .pages(&mut layout.begin(m));
-                layout.publish(m);
+                .pages(&mut layout.begin(m, [1280, 720], None));
+                assert!(m.submitted(layout, [1280, 720], None));
             };
             for _ in 0..2 {
                 paint(m, &mut data, &mut layout);
@@ -714,7 +728,7 @@ fn compact_tools_are_standalone_virtualized_and_use_only_visible_hits() -> Resul
             draw(&mut m);
             assert_eq!(
                 click(&mut m, A::Teleport(0)),
-                Intent::Command(Text::from("!tele 1")?)
+                Intent::command(Text::from("!tele 1")?)
             );
             assert_eq!(click(&mut m, A::ClearAll), Intent::None);
             draw(&mut m);
@@ -754,7 +768,7 @@ fn compact_tools_are_standalone_virtualized_and_use_only_visible_hits() -> Resul
             m.key(ArrowDown, None, false);
             assert_eq!(
                 m.key(Enter, None, false),
-                Intent::Command(Text::from("!style Scroll")?)
+                Intent::command(Text::from("!style Scroll")?)
             );
             assert_eq!(m.key(Escape, None, false), Intent::Resume);
         }

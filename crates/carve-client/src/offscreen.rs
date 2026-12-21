@@ -32,7 +32,7 @@ pub fn run(o: &Options) -> Result<()> {
         let mut menu = Lobby::new(o.clone());
         let mut hud = Hud::menu(&gpu, Target::FORMAT, o.size)?;
         if o.capture.panel == crate::interface::ClientModal::Console {
-            menu.console.modal = o.capture.panel;
+            menu.open_console(true);
         }
         while menu.pending {
             menu.poll();
@@ -53,7 +53,8 @@ pub fn run(o: &Options) -> Result<()> {
                 r.ping.as_secs_f64() * 1000.
             );
         }
-        hud.menu_frame(&gpu, &mut menu, &target.color, &target.depth)?;
+        let (_, layout) = hud.menu_frame(&gpu, &menu, &target.color, &target.depth)?;
+        menu.submitted(layout, o.size, None);
         gpu.drain()?;
         println!(
             "lobby {:?}  {} maps  {} favorites  {} replies  1 cached background draw + 1 UI draw  validation errors {}",
@@ -225,7 +226,7 @@ fn settle(
         if let Some(last) = wall {
             *last = Instant::now();
         }
-        play.game.controls.scores = o.capture.scores;
+        play.game.controls.preview_scores(o.capture.scores);
         let rate = play.game.physics.rate;
         let step = rate.interval();
         let press = |p: &mut Play, button: u32| {

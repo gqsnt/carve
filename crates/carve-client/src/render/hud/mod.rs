@@ -3,7 +3,12 @@
 mod atlas;
 mod layout;
 pub use layout::scoreboard::ScoreAction;
+pub(crate) use layout::{
+    Transport,
+    scoreboard::{Scores, Turn},
+};
 mod lobby;
+pub use lobby::MenuOutput;
 #[cfg(test)]
 mod qualification;
 mod reticle;
@@ -83,6 +88,33 @@ struct Quad {
 const LIMIT: usize = 8192;
 const _: () = assert!(size_of::<Quad>() == 52);
 
+/// Prepared layout is inert. A successful submission is the only path
+/// from this snapshot to the input controller.
+#[derive(Clone, Default)]
+pub(crate) struct FrameGeometry {
+    pub(crate) viewport: [u32; 2],
+    pub(crate) scale: f32,
+    pub(crate) view: crate::interface::HudView,
+    pub(crate) scene: (u32, u32),
+    pub(crate) interaction: u64,
+    pub(crate) boxes: crate::interface::studio::Regions,
+    pub(crate) scores: Option<Scores>,
+    pub(crate) transport: Transport,
+}
+
+impl FrameGeometry {
+    pub(crate) fn new(viewport: [u32; 2], game: &Game, ui: &Interface) -> Self {
+        Self {
+            viewport,
+            scale: ui.mode_hud.scale,
+            view: ui.hud_view,
+            scene: (game.view.world_epoch, game.view.view_epoch),
+            interaction: game.controls.generation(),
+            ..Default::default()
+        }
+    }
+}
+
 pub struct Hud {
     #[cfg(test)]
     pub(crate) calls: std::cell::Cell<u64>,
@@ -103,12 +135,7 @@ pub struct Hud {
     dropped: usize,
     viewport: [u32; 2],
     pub logical: [f32; 2],
-    prepared_scores: layout::scoreboard::Scores,
-    scores: layout::scoreboard::Scores,
-    prepared_boxes: crate::interface::studio::Regions,
-    /// Studio input must follow the submitted frame, even when a newer
-    /// layout was prepared and discarded.
-    pub boxes: crate::interface::studio::Regions,
+    prepared: FrameGeometry,
     aspect: Option<f32>,
     multiplier: f32,
 }
@@ -256,10 +283,7 @@ impl Hud {
             dropped: 0,
             viewport: size,
             logical: [0.; 2],
-            prepared_scores: Default::default(),
-            scores: Default::default(),
-            prepared_boxes: Default::default(),
-            boxes: Default::default(),
+            prepared: Default::default(),
             menu: lobby::MenuOutput::new(),
             aspect,
             multiplier,
@@ -323,38 +347,13 @@ impl Hud {
             halo: true,
             field: None,
         };
-        self.prepared_scores = if game.controls.scores {
-            layout::scoreboard::Scores::for_game(self.logical, game, ui)
-        } else {
-            Default::default()
-        };
-        self.prepared_boxes = Default::default();
-        canvas.layout(game, ui, &mut self.prepared_boxes);
-        canvas.confirmation(ui.protection.prompt(std::time::Instant::now()));
+        self.prepared = FrameGeometry::new(self.viewport, game, ui);
+        canvas.layout(game, ui, &mut self.prepared);
+        canvas.confirmation(game.controls.confirmation(std::time::Instant::now()));
         self.upload_quads(gpu);
     }
-    pub fn score_click(
-        &self,
-        game: &mut Game,
-        point: [f32; 2],
-    ) -> Option<layout::scoreboard::ScoreAction> {
-        if !game.controls.score_cursor() {
-            return None;
-        }
-        if let Some(next) = self.scores.page_hit(point, game.view.world_epoch) {
-            self.turn_scores(game, next);
-            return None;
-        }
-        self.scores.action(point, game.view.world_epoch)
-    }
-    pub fn turn_scores(&self, game: &mut Game, next: bool) {
-        if game.controls.scores {
-            self.scores.apply(game, next);
-        }
-    }
-    pub(crate) fn publish_studio(&mut self) {
-        self.scores = self.prepared_scores;
-        self.boxes = self.prepared_boxes;
+    pub(crate) fn geometry(&self) -> &FrameGeometry {
+        &self.prepared
     }
     fn upload_quads(&mut self, gpu: &Gpu) {
         #[cfg(test)]
@@ -489,5 +488,3 @@ impl Canvas<'_> {
         s
     }
 }
-
-pub use layout::Scrub;

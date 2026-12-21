@@ -1,6 +1,6 @@
 //! A single presentation sample for the clock, speeds, counters, replay
 //! cursor and all widget lanes. Never round a period to whole physics ticks.
-use crate::config::HUD_CADENCE_MS;
+use super::HUD_CADENCE_MS;
 use carve_net::{Readout, ReplayTimeline, TimerTone, Values, View};
 use carve_sim::{Vec3, game::Phase};
 

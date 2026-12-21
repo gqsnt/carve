@@ -286,7 +286,9 @@ fn steady_flow_transitions(gpu: &Gpu, target: &Target) -> Result<()> {
         const FRAMES: u32 = 360;
         timer.reserve(gpu, FRAMES);
         for i in 0..FRAMES {
-            p.game.controls.scores = (20..80).contains(&(i % 120));
+            p.game
+                .controls
+                .preview_scores((20..80).contains(&(i % 120)));
             p.game.view.hud.phase = if (160..230).contains(&i) {
                 Phase::Ready
             } else {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::interface::scrub::stage_tick;
 use crate::{interface::HudView, render::hud::atlas};
 use anyhow::Result;
 use carve_net::watch::WatchMeta;
@@ -30,7 +31,7 @@ fn replay() -> Result<Game> {
 }
 
 fn command(s: &str) -> Intent {
-    Intent::Command(Text::from(s).unwrap())
+    Intent::command(Text::from(s).unwrap())
 }
 
 #[test]
@@ -47,7 +48,7 @@ fn dock_visibility_dynamic_hit_targets_stages_and_cinematic_tab() -> Result<()> 
         for view in [HudView::Normal, HudView::Full, HudView::Clean] {
             ui.set_view(view);
             for (scores, rate) in [(false, 0), (false, 4), (true, 0), (true, 8)] {
-                g.controls.scores = scores;
+                g.controls.preview_scores(scores);
                 g.view.playback.as_mut().unwrap().quarters = rate;
                 let visible = scores || (view != HudView::Clean && rate == 0);
                 assert_eq!(Scrub::visible(&g, &ui), visible);
@@ -83,10 +84,10 @@ fn dock_visibility_dynamic_hit_targets_stages_and_cinematic_tab() -> Result<()> 
                     ClientModal::Studio,
                     ClientModal::Lobby,
                 ] {
-                    ui.modal = modal;
+                    ui.open(&mut g, modal);
                     assert_eq!(Scrub::hit(&g, &ui, size, mid), None);
                 }
-                ui.modal = ClientModal::Play;
+                ui.open(&mut g, ClientModal::Play);
             }
         }
     }
@@ -151,7 +152,7 @@ fn seek_drag_coalesces_until_ack_and_retires_on_modal_replacement_or_hidden_rele
     let mut g = replay()?;
     let mut ui = Interface::default();
     let size = [3440., 1440.];
-    g.controls.scores = true;
+    g.controls.preview_scores(true);
     Scrub::Tick(12).press(&mut g, &mut ui);
     assert!(g.seek_ready());
     for x in 0..5000 {
@@ -174,7 +175,7 @@ fn seek_drag_coalesces_until_ack_and_retires_on_modal_replacement_or_hidden_rele
         assert!(g.enqueue("!p"));
     }
     assert!(!g.enqueue("!p"));
-    g.controls.scores = false;
+    g.controls.preview_scores(false);
     Scrub::reconcile(&g, &mut ui);
     assert!(ui.seek.is_none());
     g.view.playback.as_mut().unwrap().quarters = 0;
@@ -193,6 +194,40 @@ fn seek_drag_coalesces_until_ack_and_retires_on_modal_replacement_or_hidden_rele
 }
 
 #[test]
+fn old_dock_cannot_address_a_new_focus_unpaused_timeline_or_blurred_window() -> Result<()> {
+    use crate::render::hud::FrameGeometry;
+    let mut g = replay()?;
+    let mut ui = Interface::default();
+    let size = [1280, 720];
+    let point = [640., 644.];
+    g.view.playback.as_mut().unwrap().quarters = 0;
+    let mut frame = FrameGeometry::new(size, &g, &ui);
+    frame.transport = Transport::new(&g, &ui, [1280., 720.]);
+    assert_eq!(ui.scrub_hit(&g, size, point), None);
+    ui.submitted(&frame, &g, size);
+    assert_eq!(ui.scrub_hit(&g, size, point), Some(Scrub::Tick(100)));
+    g.view.playback.as_mut().unwrap().quarters = 4;
+    assert_eq!(ui.scrub_hit(&g, size, point), None);
+    g.view.playback.as_mut().unwrap().quarters = 0;
+    g.view.playback.as_mut().unwrap().last += 1;
+    assert_eq!(ui.scrub_hit(&g, size, point), None);
+    g.view.playback.as_mut().unwrap().last -= 1;
+    g.test_meta.as_mut().unwrap().focus_epoch += 1;
+    assert_eq!(ui.scrub_hit(&g, size, point), None);
+    frame.transport = Transport::new(&g, &ui, [1280., 720.]);
+    ui.submitted(&frame, &g, size);
+    ui.scrub_hit(&g, size, point)
+        .unwrap()
+        .press(&mut g, &mut ui);
+    assert!(ui.seek.is_some());
+    ui.blur(&mut g);
+    Scrub::flush(&mut g, &mut ui);
+    assert!(ui.seek.is_none() && g.seek_ready());
+    assert_eq!(ui.scrub_hit(&g, size, point), None);
+    Ok(())
+}
+
+#[test]
 fn live_switcher_keys_share_the_same_eligibility_as_the_buttons() -> Result<()> {
     let mut g = replay()?;
     let ui = Interface::default();
@@ -201,7 +236,7 @@ fn live_switcher_keys_share_the_same_eligibility_as_the_buttons() -> Result<()> 
     g.view.focus = Some(carve_net::SessionId(7));
     let buttons = Switcher::new(size).buttons;
     for scores in [true, false] {
-        g.controls.scores = scores;
+        g.controls.preview_scores(scores);
         for count in [0, 1, 2, 500] {
             g.test_meta.as_mut().unwrap().eligible_live_count = count;
             for (i, key, cmd) in [
@@ -233,7 +268,7 @@ fn live_switcher_keys_share_the_same_eligibility_as_the_buttons() -> Result<()> 
 fn metadata_lag_cannot_redirect_a_drag_to_an_equal_length_replacement() -> Result<()> {
     let mut g = replay()?;
     let mut ui = Interface::default();
-    g.controls.scores = true;
+    g.controls.preview_scores(true);
     let meta = g.test_meta.take();
     Scrub::Tick(90).press(&mut g, &mut ui);
     Scrub::flush(&mut g, &mut ui);

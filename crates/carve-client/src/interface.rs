@@ -3,10 +3,17 @@
 mod completion;
 mod context;
 pub(crate) use context::{LastFinish, ResultKind};
+mod frame;
+mod interaction;
+pub(crate) use interaction::{Interaction, MenuInput};
+mod intent;
+pub use intent::SessionCommand;
 mod protect;
+pub(crate) mod scrub;
+pub use scrub::Scrub;
 mod spectator;
 pub(crate) mod zone_editor;
-pub use protect::{Confirmation, Protection};
+pub use protect::{ActionEpoch, Confirmation};
 pub mod studio;
 pub(crate) mod telemetry;
 use crate::{game::Game, input::Event};
@@ -63,11 +70,12 @@ pub enum Intent {
     Overlay,
     Palette,
     Studio,
-    Command(Text),
+    InvalidCommand,
+    Command(SessionCommand),
     Ssj(crate::config::SsjCommand),
     Navigate(carve_net::world::Navigate),
     Browse(carve_net::browse::Ask),
-    Panel(Text),
+    Panel(SessionCommand),
     Ask(carve_net::menu::Ask, carve_net::menu::Kind),
     Zones,
     Console,
@@ -94,7 +102,7 @@ impl Intent {
     }
 
     pub fn typed(line: Text) -> Self {
-        crate::config::SsjCommand::parse(&line).map_or(Self::Command(line), Self::Ssj)
+        crate::config::SsjCommand::parse(&line).map_or_else(|| Self::command(line), Self::Ssj)
     }
 }
 
@@ -177,6 +185,35 @@ impl Default for TextPane {
     }
 }
 impl TextPane {
+    pub fn message(&mut self, line: &str) {
+        self.tagged(line, Default::default())
+    }
+    pub fn tagged(&mut self, line: &str, span: carve_net::chat::Span) {
+        self.notice(line, span, carve_net::NoticeTone::Plain);
+    }
+    fn notice(&mut self, line: &str, span: carve_net::chat::Span, tone: carve_net::NoticeTone) {
+        if !line.is_empty()
+            && let Ok(v) = Text::from(line)
+        {
+            self.append(crate::chat::Line {
+                text: v,
+                colors: Default::default(),
+                tone,
+                span,
+                life: Duration::from_secs(5),
+            });
+        }
+    }
+    fn append(&mut self, line: crate::chat::Line) {
+        if self.scroll > 0 {
+            self.scroll = (self.scroll + 1).min(63);
+            if let Some((_, from)) = &mut self.motion {
+                *from = (*from + 1.).min(63.);
+            }
+        }
+        push(&mut self.log, line, 64);
+    }
+
     pub fn clear_input(&mut self) {
         self.input.clear();
         self.caret = 0;
@@ -352,11 +389,10 @@ struct WatchRequest {
 }
 
 pub struct Interface {
+    pub(crate) frame: crate::render::hud::FrameGeometry,
     watch_request: Option<WatchRequest>,
     pub(crate) seek: Option<SeekDrag>,
-    pub protection: Protection,
     pub studio: studio::Studio,
-    pub(crate) modal: ClientModal,
     /// Effective layout (or Studio draft). Resolve on transitions, never per quad.
     pub mode_hud: crate::config::ModeHud,
     mode: carve_sim::Mode,
@@ -388,12 +424,11 @@ pub struct Interface {
 impl Default for Interface {
     fn default() -> Self {
         Self {
+            frame: Default::default(),
             seek: None,
-            protection: Default::default(),
             hints: Default::default(),
             practice_hints: Default::default(),
             studio: Default::default(),
-            modal: ClientModal::Play,
             mode_hud: Default::default(),
             mode: carve_sim::Mode::Surf,
             watching: false,
@@ -430,39 +465,28 @@ fn push<T>(queue: &mut VecDeque<T>, line: T, limit: usize) {
     queue.push_back(line);
 }
 impl Interface {
-    pub fn modal(&self) -> ClientModal {
-        self.modal
-    }
     pub fn in_studio(&self) -> bool {
-        self.modal == ClientModal::Studio
+        self.studio.active()
     }
     pub fn message(&mut self, line: &str) {
-        self.tagged(line, Default::default())
+        self.text.message(line);
     }
     pub fn tagged(&mut self, line: &str, span: carve_net::chat::Span) {
-        self.notice(line, span, carve_net::NoticeTone::Plain);
+        self.text.tagged(line, span);
     }
     fn notice(&mut self, line: &str, span: carve_net::chat::Span, tone: carve_net::NoticeTone) {
-        if !line.is_empty()
-            && let Ok(v) = Text::from(line)
-        {
-            self.append(crate::chat::Line {
-                text: v,
-                colors: Default::default(),
-                tone,
-                span,
-                life: Duration::from_secs(5),
-            });
-        }
+        self.text.notice(line, span, tone);
     }
-    fn append(&mut self, line: crate::chat::Line) {
-        if self.text.scroll > 0 {
-            self.text.scroll = (self.text.scroll + 1).min(63);
-            if let Some((_, from)) = &mut self.text.motion {
-                *from = (*from + 1.).min(63.);
-            }
+    pub(crate) fn inherit_console(&mut self, mut pane: TextPane) {
+        // History travels with the desktop session, but old chat must never
+        // pop up as a fresh notice on a new server.
+        for line in &mut pane.log {
+            line.life = Duration::ZERO;
         }
-        push(&mut self.text.log, line, 64);
+        for line in self.text.log.drain(..) {
+            pane.append(line);
+        }
+        self.text = pane;
     }
     pub fn visible_lines(&self) -> impl Iterator<Item = &crate::chat::Line> {
         self.text
@@ -531,10 +555,8 @@ impl Interface {
         self.resolve_hud();
     }
 
-    pub fn cycle_watch(&mut self, reverse: bool) {
-        if self.modal == ClientModal::Play {
-            self.set_view(self.hud_view.cycle(reverse));
-        }
+    pub(crate) fn cycle_watch(&mut self, reverse: bool) {
+        self.set_view(self.hud_view.cycle(reverse));
     }
 
     pub fn cinema(&self) -> bool {
@@ -545,11 +567,11 @@ impl Interface {
         self.zones && !self.watching && !self.cinema()
     }
 
-    pub(crate) fn needs_viewport(&self, scores: bool) -> bool {
+    pub(crate) fn needs_viewport(&self, controls: &crate::input::Controls) -> bool {
         !self.cinema()
-            || scores
-            || self.modal != ClientModal::Play
-            || self.protection.prompt(std::time::Instant::now()).is_some()
+            || controls.scores()
+            || controls.modal() != ClientModal::Play
+            || controls.confirmation(std::time::Instant::now()).is_some()
             || self.zone.active()
     }
 
@@ -566,18 +588,18 @@ impl Interface {
             &game.view,
             game.run_status(),
             Duration::ZERO,
-            self.modal == ClientModal::Play,
+            game.controls.modal() == ClientModal::Play,
         );
         self.zone = Default::default();
         self.hints = game.controls.bindings.course_hints();
         self.practice_hints = game.controls.bindings.practice_hints();
         self.last_split = 0;
         self.split_time = Duration::ZERO;
-        self.protection.cancel();
+        game.controls.cancel_confirmation();
         self.flow.update(
             &game.motion,
             &game.view,
-            game.controls.scores && self.modal == ClientModal::Play,
+            game.controls.scores() && game.controls.modal() == ClientModal::Play,
             Duration::ZERO,
         );
         Ok(())
@@ -606,7 +628,7 @@ impl Interface {
             view,
             game.run_status(),
             delta,
-            self.modal == ClientModal::Play,
+            game.controls.modal() == ClientModal::Play,
         );
         if self.debug && self.diagnostics.revision != game.motion.cadence.revision {
             self.diagnostics = telemetry::Diagnostics {
@@ -621,7 +643,7 @@ impl Interface {
         self.flow.update(
             &game.motion,
             view,
-            game.controls.scores && self.modal == ClientModal::Play,
+            game.controls.scores() && game.controls.modal() == ClientModal::Play,
             delta,
         );
         while let Some(event) = game.notice_after(self.last_notice) {
@@ -641,7 +663,7 @@ impl Interface {
         self.replay = view.playback.is_some();
         let mut last = self.last_ssj;
         for line in game.ssj_lines(&mut last) {
-            self.append(line);
+            self.text.append(line);
         }
         self.last_ssj = last;
         self.split(view.hud.split_ns, view.hud.elapsed_ns, delta);
@@ -658,130 +680,6 @@ impl Interface {
             };
         }
     }
-    pub fn dispatched(&mut self, intent: &Intent) {
-        if matches!(
-            intent,
-            Intent::Command(_) | Intent::Panel(_) | Intent::Browse(_) | Intent::Navigate(_)
-        ) {
-            self.seek = None;
-        }
-        if intent.resets_finish() {
-            self.finish.dismiss();
-        }
-    }
-
-    /// Only a local intent can reclaim the pointer after a delayed camera
-    /// update. Moving or editing chat in the meantime is not a cancellation.
-    pub fn request_camera(&mut self, game: &Game, intent: Intent) {
-        if intent.back(game.stance()) || intent.protected() {
-            self.watch_request = None;
-        }
-        if intent.watch() && !intent.back(game.stance()) {
-            let target = match intent {
-                Intent::Navigate(carve_net::world::Navigate::Watch(id)) => Some(id),
-                _ => None,
-            };
-            let replay = intent.command().is_some_and(|c| {
-                use carve_plugins::command::Action;
-                matches!(c.action, Action::Replay | Action::Ghost)
-                    || c.action == Action::Spectate
-                        && (c.args.is_empty()
-                            || c.args
-                                .trim()
-                                .split_once(' ')
-                                .is_some_and(|(kind, _)| matches!(kind, "record" | "report")))
-                    || carve_plugins::ReplayTarget::parse(c.args).is_some()
-            }) || matches!(intent, Intent::Browse(_) | Intent::Ask(..));
-            self.wait_for_camera(game, std::time::Instant::now(), replay, target);
-        }
-    }
-
-    pub(crate) fn wait_for_camera(
-        &mut self,
-        game: &Game,
-        started: std::time::Instant,
-        replay: bool,
-        target: Option<carve_net::SessionId>,
-    ) {
-        self.watch_request = Some(WatchRequest {
-            world: game.view.world_epoch,
-            epoch: game.view.view_epoch,
-            started,
-            replay,
-            target,
-            denied: false,
-        });
-    }
-
-    pub(crate) fn reconcile_camera(&mut self, game: &mut Game) {
-        use crate::input::InputOwner;
-        let Some(request) = &self.watch_request else {
-            return;
-        };
-        let v = &game.view;
-        let expired = request.denied
-            || request.world != v.world_epoch
-            || request.started.elapsed() >= Duration::from_secs(8);
-        if !expired && v.view_epoch == request.epoch {
-            return;
-        }
-        let matched = !expired
-            && v.hud.watching.is_some()
-            && request.target.is_none_or(|id| v.focus == Some(id))
-            && request.replay == v.playback.is_some();
-        self.watch_request = None;
-        if self.modal == ClientModal::Play {
-            if matched && game.controls.owner != InputOwner::Watch {
-                game.controls.route(InputOwner::Watch);
-            } else if v.hud.watching.is_none() && game.controls.owner == InputOwner::Watch {
-                game.controls.route(InputOwner::Play);
-            }
-        }
-    }
-
-    pub fn arrive(&mut self, game: &mut Game) {
-        self.watch_request = None;
-        self.chat.invalidate();
-        self.open(game, ClientModal::Play);
-        game.controls
-            .arrive(game.stance() == carve_plugins::Stance::Spectate);
-    }
-
-    pub fn open(&mut self, game: &mut Game, modal: ClientModal) {
-        let watching = game.stance() == carve_plugins::Stance::Spectate;
-        game.motion
-            .pause(&game.view, modal == ClientModal::Lobby && game.can_pause());
-        self.reduce(&mut game.controls, modal, watching);
-    }
-
-    fn reduce(
-        &mut self,
-        controls: &mut crate::input::Controls,
-        modal: ClientModal,
-        watching: bool,
-    ) {
-        use crate::input::InputOwner;
-        if modal != ClientModal::Play {
-            self.finish.dismiss();
-        }
-        self.seek = None;
-        self.close_studio(false);
-        self.chat.filters_open = false;
-        self.protection.cancel();
-        self.text.clear_input();
-        controls.route(match modal {
-            ClientModal::Play if watching => InputOwner::Watch,
-            ClientModal::Play => InputOwner::Play,
-            ClientModal::Lobby | ClientModal::Studio => InputOwner::Overlay,
-            ClientModal::Console | ClientModal::Chat => InputOwner::Typing,
-        });
-        if modal == ClientModal::Studio {
-            self.edit_hud();
-        } else {
-            self.modal = modal;
-        }
-    }
-
     pub fn event(&mut self, game: &mut Game, event: Event) -> Intent {
         match event {
             Event::Command(text) => return Intent::typed(text),
@@ -789,7 +687,11 @@ impl Interface {
             Event::Chat => self.open(game, ClientModal::Chat),
             Event::Pause => return Intent::Overlay,
             Event::Studio => return Intent::Studio,
-            Event::WatchView { reverse } => self.cycle_watch(reverse),
+            Event::WatchView { reverse } => {
+                if game.controls.modal() == ClientModal::Play {
+                    self.cycle_watch(reverse);
+                }
+            }
         }
         Intent::None
     }
@@ -809,7 +711,7 @@ impl Interface {
                 }
                 let raw = self.text.input;
                 let command = raw.trim();
-                let chat = self.modal == ClientModal::Chat;
+                let chat = game.controls.modal() == ClientModal::Chat;
                 let mut line = Text::new();
                 if chat && !command.starts_with(['!', '/']) {
                     let Some(prefix) = self.chat.active().send.prefix() else {
@@ -984,7 +886,7 @@ mod tests {
                     ui.reduce(&mut controls, from, watching);
                     ui.text.insert("draft");
                     ui.reduce(&mut controls, to, watching);
-                    assert_eq!(ui.modal(), to);
+                    assert_eq!(controls.modal(), to);
                     assert_eq!(ui.in_studio(), to == Studio);
                     assert!(ui.text.input.is_empty());
                     let (owner, input) = match to {
@@ -993,7 +895,7 @@ mod tests {
                         Chat | Console => (InputOwner::Typing, ModalInput::Text),
                         Studio | Lobby => (InputOwner::Overlay, ModalInput::Pointer),
                     };
-                    assert_eq!(controls.owner, owner);
+                    assert_eq!(controls.owner(), owner);
                     assert_eq!(to.input(true, owner, false), input);
                     assert_eq!(
                         to.input(true, owner, true),
@@ -1111,11 +1013,11 @@ fn spectate_camera_requests_classify_bare_and_archived_replays() -> Result<()> {
         Default::default(),
     )?;
     for (intent, expected) in [
-        (Intent::Command(Text::from("!spec")?), true),
-        (Intent::Command(Text::from("!spec record 42")?), true),
-        (Intent::Command(Text::from("!spec report 7")?), true),
-        (Intent::Command(Text::from("!spec wr")?), true),
-        (Intent::Command(Text::from("!spec alice")?), false),
+        (Intent::command(Text::from("!spec")?), true),
+        (Intent::command(Text::from("!spec record 42")?), true),
+        (Intent::command(Text::from("!spec report 7")?), true),
+        (Intent::command(Text::from("!spec wr")?), true),
+        (Intent::command(Text::from("!spec alice")?), false),
         (
             Intent::Navigate(carve_net::world::Navigate::Watch(carve_net::SessionId(9))),
             false,

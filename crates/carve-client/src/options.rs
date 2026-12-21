@@ -1156,12 +1156,15 @@ fn legacy_hud_switch_and_cli_select_one_reversible_view() -> Result<()> {
     ui.configure_hud(&mut game, legacy.profile.data.hud)?;
     ui.set_view(legacy.hud_view);
     ui.zones = legacy.zones;
-    assert!(!ui.zones_visible() && !ui.needs_viewport(false) && ui.needs_viewport(true));
+    assert!(!ui.zones_visible() && !ui.needs_viewport(&game.controls));
+    game.controls.preview_scores(true);
+    assert!(ui.needs_viewport(&game.controls));
+    game.controls.preview_scores(false);
     ui.cycle_watch(false);
     assert!(ui.zones_visible());
     for view in [HudView::Clean, HudView::Normal] {
         ui.open(&mut game, ClientModal::Console);
-        assert!(ui.needs_viewport(false));
+        assert!(ui.needs_viewport(&game.controls));
         ui.text.insert("hud");
         assert_eq!(
             ui.editor_key(&mut game, winit::keyboard::KeyCode::Enter, None, false),
@@ -1172,6 +1175,6 @@ fn legacy_hud_switch_and_cli_select_one_reversible_view() -> Result<()> {
     }
     ui.set_view(HudView::Clean);
     assert!(ui.edit_zone(&mut game, "!zone new start"));
-    assert!(ui.zone.active() && ui.needs_viewport(false) && !ui.zones_visible());
+    assert!(ui.zone.active() && ui.needs_viewport(&game.controls) && !ui.zones_visible());
     Ok(())
 }

@@ -2,7 +2,7 @@
 //! The received course remains the authority for prediction and F8.
 use super::*;
 use carve_net::NoticeTone;
-use carve_plugins::{CommandTable, command::Action, courses};
+use carve_plugins::{command::Action, courses};
 use carve_sim::{
     Bounds, TraceWorld, Vec3,
     game::{Pose, Zone, ZoneKind},
@@ -583,22 +583,30 @@ impl Editor {
 impl Interface {
     /// Called only after ranked command protection has accepted the intent.
     pub fn edit_zone(&mut self, game: &mut Game, line: &str) -> bool {
-        let Ok(cmd) = CommandTable::parse(line) else {
+        let Some(cmd) = Text::from(line).ok().and_then(SessionCommand::parse) else {
             return false;
         };
-        if cmd.action != Action::Zone
-            || !cmd.args.split_ascii_whitespace().next().is_some_and(local)
+        self.edit_zone_command(game, &cmd)
+    }
+    pub fn edit_zone_command(&mut self, game: &mut Game, cmd: &SessionCommand) -> bool {
+        if cmd.action() != Action::Zone
+            || !cmd
+                .args()
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(local)
         {
             return false;
         }
-        if let Err(e) = self.zone.apply(game, cmd.args) {
-            self.message(&e.to_string());
+        match self.zone.apply(game, cmd.args()) {
+            Ok(()) => self.zone_changed(game),
+            Err(e) => self.message(&e.to_string()),
         }
         self.zone.aim(game, false);
         true
     }
     pub fn zone_key(&mut self, game: &mut Game, key: KeyCode) -> bool {
-        if self.modal() != ClientModal::Play || !self.zone.active() {
+        if !self.zone_focused(game) {
             return false;
         }
         let cmd = match key {
@@ -610,7 +618,7 @@ impl Interface {
         self.edit_zone(game, cmd)
     }
     pub fn zone_click(&mut self, game: &mut Game) -> bool {
-        if self.modal() != ClientModal::Play {
+        if !self.zone_focused(game) {
             return false;
         }
         let Some(d) = self.zone.draft else {
@@ -751,6 +759,39 @@ mod tests {
             editor.draft.context("restart")?.stage,
             Stage::Second(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn zone_draft_only_accepts_captured_play_and_blur_clears_held_input() -> Result<()> {
+        use crate::input::{InputOwner, Key};
+        use ClientModal::*;
+        let mut game = session()?;
+        let mut ui = Interface::default();
+        for modal in [Play, Lobby, Studio, Console, Chat] {
+            ui.open(&mut game, Play);
+            let epoch = game.action_epoch();
+            assert!(ui.edit_zone(&mut game, "!zone new start"));
+            assert_ne!(game.action_epoch(), epoch);
+            game.controls.key(Key::code(KeyCode::KeyW), true);
+            assert_ne!(game.controls.buttons(), 0);
+            game.controls.key(Key::code(KeyCode::Tab), true);
+            assert_eq!(game.controls.owner(), InputOwner::Peek);
+            assert!(!ui.zone_click(&mut game));
+            game.controls.unlock_scores();
+            if modal != Play {
+                ui.open(&mut game, modal);
+            }
+            assert!(!ui.zone_key(&mut game, KeyCode::Escape));
+            assert!(!ui.zone_click(&mut game));
+            ui.blur(&mut game);
+            assert!(!game.controls.scores());
+            assert_eq!(game.controls.buttons(), 0);
+            ui.open(&mut game, Play);
+            assert_eq!(game.controls.buttons(), 0);
+            assert!(ui.zone_key(&mut game, KeyCode::Escape));
+            assert!(!ui.zone.active());
+        }
         Ok(())
     }
 

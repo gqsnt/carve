@@ -307,8 +307,8 @@ fn wave1_studio_and_worlds() -> Result<()> {
         play.draw(&gpu, &target.color, &target.depth, None)?;
         use crate::interface::studio::Region;
         let keys = Region::Actions as usize;
-        let [x, y, w, h] = play.hud.boxes[keys];
-        let [chat_x, _, chat_w, chat_h] = play.hud.boxes[Region::Chat as usize];
+        let [x, y, w, h] = play.ui.frame.boxes[keys];
+        let [chat_x, _, chat_w, chat_h] = play.ui.frame.boxes[Region::Chat as usize];
         assert!(w > 0. && h > 0. && chat_w > 0. && chat_h > 0.);
         assert!(chat_x + chat_w + 10. <= x, "stock HUD covers chat");
         assert!(
@@ -317,7 +317,7 @@ fn wave1_studio_and_worlds() -> Result<()> {
         );
         let at = [x + w * 0.5, y + h * 0.5];
         let ui = &mut play.ui;
-        ui.studio.press(&play.hud.boxes, ui.mode_hud.layout, at);
+        ui.studio.press(&ui.frame.boxes, ui.mode_hud.layout, at);
         ui.studio_drag(
             play.hud.logical,
             [chat_x + chat_w + 32. + w * 0.525, at[1] - 45.],
@@ -330,7 +330,7 @@ fn wave1_studio_and_worlds() -> Result<()> {
         );
         capture(&o, &mut play, &gpu, &target)?;
         assert!(
-            play.hud.boxes[keys][0] >= chat_x + chat_w + 10.,
+            play.ui.frame.boxes[keys][0] >= chat_x + chat_w + 10.,
             "resized key overlay covers chat"
         );
         play.ui.open(&mut play.game, ClientModal::Play);

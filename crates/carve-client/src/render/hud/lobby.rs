@@ -25,12 +25,40 @@ const LINE: Color = [159, 195, 217, 52];
 /// Only the submitted layout may replace the click targets. Preparing a
 /// second frame (including a discarded frame) never edits the live menu.
 #[derive(Default)]
-pub(super) struct MenuOutput {
-    hits: Vec<Hit>,
-    selected: usize,
-    offset: usize,
-    visible: usize,
-    max_scroll: usize,
+pub struct MenuOutput {
+    pub(crate) hits: Vec<Hit>,
+    pub(crate) selected: usize,
+    pub(crate) offset: usize,
+    pub(crate) visible: usize,
+    pub(crate) max_scroll: usize,
+    stamp: MenuStamp,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct MenuStamp {
+    viewport: [u32; 2],
+    revision: u64,
+    scene: Option<(u32, u32, u64)>,
+    selection: (usize, usize),
+    page: Option<Page>,
+}
+
+impl MenuStamp {
+    fn new(menu: &Lobby, viewport: [u32; 2], game: Option<&Game>) -> Self {
+        Self {
+            viewport,
+            revision: menu.geometry_revision,
+            scene: game.map(|g| {
+                (
+                    g.view.world_epoch,
+                    g.view.view_epoch,
+                    g.controls.generation(),
+                )
+            }),
+            selection: (menu.selected, menu.offset),
+            page: Some(menu.page),
+        }
+    }
 }
 
 struct Menu<'a> {
@@ -53,7 +81,13 @@ impl MenuOutput {
         }
     }
 
-    fn begin<'a>(&'a mut self, source: &'a Lobby) -> Menu<'a> {
+    fn begin<'a>(
+        &'a mut self,
+        source: &'a Lobby,
+        viewport: [u32; 2],
+        game: Option<&Game>,
+    ) -> Menu<'a> {
+        self.stamp = MenuStamp::new(source, viewport, game);
         self.hits.clear();
         self.max_scroll = 0;
         self.selected = source.selected;
@@ -62,21 +96,14 @@ impl MenuOutput {
         Menu { source, out: self }
     }
 
-    fn publish(&mut self, menu: &mut Lobby) {
-        std::mem::swap(&mut self.hits, &mut menu.hits);
-        menu.selected = self.selected;
-        menu.offset = self.offset;
-        menu.visible = self.visible;
-        if let Some(scroll) = menu.dialog.as_mut().and_then(|d| d.scroll()) {
-            scroll.max = self.max_scroll;
-            scroll.move_by(0);
-        }
+    pub(crate) fn current(&self, menu: &Lobby, viewport: [u32; 2], game: Option<&Game>) -> bool {
+        self.stamp == MenuStamp::new(menu, viewport, game)
     }
 }
 
 impl Hud {
-    pub(crate) fn publish_settings(&mut self, menu: &mut Lobby) {
-        self.menu.publish(menu);
+    pub(crate) fn menu_geometry(&self) -> &MenuOutput {
+        &self.menu
     }
 
     /// Blend settings over the current level with the play atlas. No second
@@ -104,7 +131,7 @@ impl Hud {
             c.halo = true;
             c.message(g, ui);
         }
-        let mut layout = self.menu.begin(menu);
+        let mut layout = self.menu.begin(menu, self.viewport, Some(g));
         c.pages(&mut layout);
         if menu.dialog.is_none() {
             c.confirmation(menu.live.confirmation);
@@ -117,14 +144,13 @@ impl Hud {
     pub fn menu_frame(
         &mut self,
         gpu: &Gpu,
-        menu: &mut Lobby,
+        menu: &Lobby,
         color: &TextureView,
         depth: &TextureView,
-    ) -> Result<SubmissionIndex> {
+    ) -> Result<(SubmissionIndex, &MenuOutput)> {
         self.prepare_menu(gpu, menu)?;
         let id = self.submit_menu(gpu, color, depth)?;
-        self.publish_settings(menu);
-        Ok(id)
+        Ok((id, self.menu_geometry()))
     }
 
     pub(crate) fn prepare_menu(&mut self, gpu: &Gpu, menu: &Lobby) -> Result<()> {
@@ -150,11 +176,17 @@ impl Hud {
                 theme::alpha(theme::BACKDROP, 78)
             },
         });
-        let mut layout = self.menu.begin(menu);
+        let mut layout = self.menu.begin(menu, self.viewport, None);
         c.pages(&mut layout);
-        if menu.dialog.is_none() && menu.console.modal == crate::interface::ClientModal::Console {
+        if menu.dialog.is_none()
+            && let Some(pane) = menu.console()
+        {
             c.rect([0., 0., w, h], 0., [0, 6, 14, 177]);
-            c.console(&menu.console);
+            c.console(
+                pane,
+                menu.options.profile.data.hud.options.console_height,
+                None,
+            );
         }
         ensure!(c.data.len() < LIMIT, "menu overlay is full");
         self.upload_quads(gpu);

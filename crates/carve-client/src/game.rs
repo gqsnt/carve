@@ -37,6 +37,8 @@ pub struct Game {
     #[cfg(test)]
     pub(crate) test_card: Option<carve_net::CourseContext>,
     #[cfg(test)]
+    pub(crate) test_vote: Option<carve_net::MapVote>,
+    #[cfg(test)]
     pub(crate) test_scores: Option<Box<carve_net::Scoreboard>>,
     #[cfg(test)]
     pub(crate) test_widgets: Option<carve_net::Definitions>,
@@ -55,7 +57,7 @@ pub struct Game {
     pub ticks: u64,
     pub overflows: u64,
     pub stalls: u64,
-    generation: u64,
+    local_generation: u64,
     elapsed: Duration,
     interval: Duration,
     from_eye: Vec3,
@@ -110,6 +112,8 @@ impl Game {
             #[cfg(test)]
             test_card: None,
             #[cfg(test)]
+            test_vote: None,
+            #[cfg(test)]
             test_scores: None,
             #[cfg(test)]
             test_widgets: None,
@@ -128,7 +132,7 @@ impl Game {
             ticks: 0,
             stalls: 0,
             overflows: 0,
-            generation: 1,
+            local_generation: 1,
             elapsed: Duration::ZERO,
             interval: physics.rate.interval(),
             from_eye: view.player.eye(),
@@ -192,8 +196,10 @@ impl Game {
     }
     pub fn poll_menu(&mut self) -> Result<()> {
         if let Some(view) = self.link.poll_menu()? {
-            let cut = changed_camera(&self.view, &view);
+            let previous = self.view;
+            let cut = changed_camera(&previous, &view);
             self.view = view;
+            self.observe_local_transition(&previous);
             if cut {
                 self.cut(true)
             }
@@ -230,6 +236,10 @@ impl Game {
         self.link.context().filter(|c| c.matches(&self.view))
     }
     pub fn vote_prompt(&self) -> Option<carve_net::MapVote> {
+        #[cfg(test)]
+        if let Some(vote) = self.test_vote {
+            return Some(vote);
+        }
         self.link.vote_prompt()
     }
     pub fn widgets(&self) -> carve_net::Definitions {
@@ -287,7 +297,7 @@ impl Game {
         self.elapsed = Duration::ZERO;
         self.last_input = self.view.player.look();
         self.last_step = Step::default();
-        self.generation = self.generation.wrapping_add(1);
+        self.local_generation = self.local_generation.wrapping_add(1);
         self.controls
             .arrive(self.stance() == carve_plugins::Stance::Spectate);
         self.cut(true);
@@ -445,13 +455,13 @@ impl Game {
         }
     }
 
-    /// The server guards its own deferred work. This local serial also
-    /// invalidates UI work that hasn't reached the ordered channel yet.
-    pub fn attempt(&self) -> u64 {
-        self.generation
+    /// Client-observed discontinuities, including predicted changes before
+    /// a fresh server CourseContext arrives. Only the server owns an attempt.
+    pub fn local_generation(&self) -> u64 {
+        self.local_generation
     }
 
-    fn observe_attempt(&mut self, previous: &View) {
+    fn observe_local_transition(&mut self, previous: &View) {
         use carve_sim::game::Phase::*;
         let (a, b) = (previous.hud, self.view.hud);
         if previous.view_epoch != self.view.view_epoch
@@ -461,7 +471,7 @@ impl Game {
             || a.phase != b.phase && matches!(b.phase, Running | Practice | Ready | Invalid)
             || b.phase == Running && b.elapsed_ns < a.elapsed_ns
         {
-            self.generation = self.generation.wrapping_add(1);
+            self.local_generation = self.local_generation.wrapping_add(1);
         }
     }
 
@@ -584,7 +594,10 @@ impl Game {
     fn poll(&mut self) -> Result<()> {
         let watching = self.arena.map.has_movers() && self.view.hud.watching.is_some();
         let offsets = watching.then(|| self.offsets());
-        if let Some(update) = self.link.poll_view(&self.arena.map, self.controls.scores)? {
+        if let Some(update) = self
+            .link
+            .poll_view(&self.arena.map, self.controls.scores())?
+        {
             let previous = self.view;
             self.view = update.view;
             let adjust = update.adjust;
@@ -604,7 +617,7 @@ impl Game {
                 self.ghosts = previous.ghosts;
                 self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
             }
-            self.observe_attempt(&previous);
+            self.observe_local_transition(&previous);
             if self.view.hud.watching.is_some() {
                 // A fresh authoritative pose can arrive between input ticks.
                 self.motion.watch(&self.view, &self.physics);
@@ -658,7 +671,7 @@ impl Game {
                 output.step(frame.input_tick, previous, self.view, self.last_step, peers);
             }
         }
-        self.observe_attempt(&previous);
+        self.observe_local_transition(&previous);
         let reset = changed_camera(&previous, &self.view) || self.last_step.reset_view;
         if reset
             || self.last_step.teleported

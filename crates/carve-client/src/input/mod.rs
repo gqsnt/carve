@@ -210,11 +210,7 @@ impl Bindings {
 #[derive(Default)]
 pub struct Controls {
     pub bindings: Bindings,
-    pub scores: bool,
-    pub score_pointer: bool,
-    pub(crate) score_page: usize,
-    pub owner: InputOwner,
-    practice_reclaim: Option<std::time::Instant>,
+    pub(crate) interaction: crate::interface::Interaction,
     physical: PhysicalInput,
     held: u32,
     pressed: u32,
@@ -231,21 +227,11 @@ impl Controls {
             ..Default::default()
         }
     }
-    pub fn score_cursor(&self) -> bool {
-        self.scores && (self.score_pointer || self.owner == InputOwner::Watch)
-    }
-
     pub fn clear(&mut self) {
-        if self.owner == InputOwner::Peek {
-            self.owner = InputOwner::Play;
-        }
-        self.practice_reclaim = None;
+        self.interaction.clear();
         for e in &mut self.bindings.entries {
             e.down = false;
         }
-        self.score_page = 0;
-        self.scores = false;
-        self.score_pointer = false;
         self.physical = PhysicalInput::default();
         self.held = 0;
         self.pressed = 0;
@@ -269,13 +255,14 @@ impl Controls {
     }
 
     pub fn key(&mut self, key: Key, down: bool) -> Option<Event> {
+        let owner = self.owner();
         // Releases reconcile accepted presses even through an editor.
         // Never promote keys first typed in text fields into movement.
-        if down && matches!(self.owner, InputOwner::Typing | InputOwner::Overlay) {
+        if down && matches!(owner, InputOwner::Typing | InputOwner::Overlay) {
             return None;
         }
         if down
-            && self.scores
+            && self.scores()
             && matches!(
                 key.button,
                 Button::Mouse(MouseButton::Left | MouseButton::Right)
@@ -298,7 +285,7 @@ impl Controls {
         let e = entries.iter_mut().find(|e| e.key == key)?;
         if e.down == down
             || down
-                && self.owner == InputOwner::Watch
+                && owner == InputOwner::Watch
                 && matches!(e.action, Action::Hold(_) | Action::Select(_))
         {
             return None;
@@ -325,20 +312,11 @@ impl Controls {
                 if down && !self.physical.scores.contains(&key) {
                     let _ = self.physical.scores.try_push(key);
                 }
-                self.scores = entries
-                    .iter()
-                    .any(|e| e.down && matches!(e.action, Action::Scores));
-                if !self.scores {
-                    self.score_page = 0;
-                    self.score_pointer = false;
-                }
-                if matches!(self.owner, InputOwner::Play | InputOwner::Peek) {
-                    self.owner = if self.scores {
-                        InputOwner::Peek
-                    } else {
-                        InputOwner::Play
-                    };
-                }
+                self.interaction.tab(
+                    entries
+                        .iter()
+                        .any(|e| e.down && matches!(e.action, Action::Scores)),
+                );
             }
             _ if !down => return None,
             Action::Select(tool) => self.pressed = (self.pressed & !EQUIP) | tool.bits(),
@@ -679,23 +657,23 @@ fn score_cursor_is_direct_on_watch_and_peek_consumes_mouse_binds_but_preserves_j
     let mut c = Controls::default();
     let tab = Key::code(KeyCode::Tab);
     c.key(tab, true);
-    assert!(c.scores && c.owner == InputOwner::Peek && !c.score_cursor());
+    assert!(c.scores() && c.owner() == InputOwner::Peek && !c.score_cursor());
     for button in [MouseButton::Left, MouseButton::Right] {
         c.key(Key::mouse(button), true);
         assert_eq!(c.buttons(), 0);
     }
     c.wheel(1.);
     assert_ne!(c.buttons() & JUMP, 0);
-    c.score_pointer = true;
-    c.score_page = 2;
+    c.unlock_scores();
+    c.show_page(2);
     assert!(c.score_cursor());
     c.key(tab, false);
-    assert!(!c.score_cursor() && c.score_page == 0);
+    assert!(!c.score_cursor() && c.score_page() == 0);
     c.route(InputOwner::Watch);
     c.key(tab, true);
-    assert!(c.score_cursor() && !c.score_pointer);
+    assert!(c.score_cursor() && !c.scores_unlocked());
     c.key(tab, false);
-    assert!(!c.score_cursor() && c.owner == InputOwner::Watch);
+    assert!(!c.score_cursor() && c.owner() == InputOwner::Watch);
 }
 
 #[test]

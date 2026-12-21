@@ -81,7 +81,7 @@ impl Retry {
 impl Session {
     pub(super) fn attempt(&self) -> u64 {
         match &self.screen {
-            Screen::Game(p) => p.game.attempt(),
+            Screen::Game(p) => p.game.local_generation(),
             Screen::Menu(_) => 0,
         }
     }

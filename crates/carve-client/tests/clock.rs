@@ -179,10 +179,7 @@ fn editor_submission_confirms_a_deep_command_without_holding_enter() -> Result<(
     let mut ui = Interface::default();
     for modal in [ClientModal::Chat, ClientModal::Console] {
         ui.open(&mut game, modal);
-        assert_eq!(
-            ui.modal().input(true, game.controls.owner, false),
-            ModalInput::Text
-        );
+        assert_eq!(game.controls.input_mode(true, false), ModalInput::Text);
         for cmd in ["!p", "!n", "!s2"] {
             let time = Instant::now();
             let submit = |ui: &mut Interface, game: &mut Game| {
@@ -191,26 +188,20 @@ fn editor_submission_confirms_a_deep_command_without_holding_enter() -> Result<(
             };
             let first = submit(&mut ui, &mut game);
             assert!(matches!(first, Intent::Command(line) if line.as_str() == cmd));
-            assert_eq!(
-                ui.protection.request(&game, first, None, time),
-                Intent::None
-            );
-            assert_eq!(ui.protection.prompt(time), Some(Confirmation::Repeat));
-            assert_eq!(ui.modal(), modal);
+            assert_eq!(game.request(first, None, time), Intent::None);
+            assert_eq!(game.controls.confirmation(time), Some(Confirmation::Repeat));
+            assert_eq!(game.controls.modal(), modal);
             let second = submit(&mut ui, &mut game);
             let later = time + Duration::from_secs(2);
-            assert_eq!(ui.protection.request(&game, second, None, later), first);
-            assert_eq!(ui.protection.prompt(later), None);
+            assert_eq!(game.request(second, None, later), first);
+            assert_eq!(game.controls.confirmation(later), None);
         }
     }
     for line in ["say !p", "say noclip", "say noclip is fun", "say /end"] {
         ui.text.insert(line);
         let action = ui.editor_key(&mut game, KeyCode::Enter, None, false);
         assert!(matches!(action, Intent::Command(text) if text.as_str() == line));
-        assert_eq!(
-            ui.protection.request(&game, action, None, Instant::now()),
-            action
-        );
+        assert_eq!(game.request(action, None, Instant::now()), action);
     }
     Ok(())
 }

@@ -1,6 +1,8 @@
 //! Complete a line on explicit Tab. Walk the local catalog without retaining
 //! a copy, and never dispatch a suggestion until the user submits it.
-use super::{ClientModal, Interface};
+#[cfg(test)]
+use super::Interface;
+use super::{ClientModal, TextPane};
 use crate::config::ClientConfig;
 use carve_net::Text;
 use carve_plugins::{Features, runner_commands};
@@ -165,24 +167,25 @@ impl Cycle {
         answer
     }
 }
-impl Interface {
+impl TextPane {
     pub fn complete(
         &mut self,
+        modal: ClientModal,
         maps: &[MapFile],
         config: &ClientConfig,
         active: Option<(Mode, Features)>,
     ) {
-        let c = self.text.cycle.get_or_insert_with(|| Cycle {
-            original: self.text.input,
+        let c = self.cycle.get_or_insert_with(|| Cycle {
+            original: self.input,
             ..Cycle::default()
         });
-        self.text.input = c.next(self.modal == ClientModal::Chat, maps, config, active);
-        self.text.caret = self.text.input.len();
-        self.text.all = false;
+        self.input = c.next(modal == ClientModal::Chat, maps, config, active);
+        self.caret = self.input.len();
+        self.all = false;
     }
-    pub(crate) fn command_hint(&self) -> Option<Text> {
-        let input = self.text.input.trim();
-        if input.is_empty() || self.text.cycle.is_some() || input.contains(' ') {
+    pub(crate) fn command_hint(&self, active: Option<Mode>) -> Option<Text> {
+        let input = self.input.trim();
+        if input.is_empty() || self.cycle.is_some() || input.contains(' ') {
             return None;
         }
         let query = input.trim_start_matches(['!', '/']);
@@ -206,17 +209,14 @@ impl Interface {
             .into_iter()
             .filter(|_| input == query)
             .chain(["ssj"].into_iter().filter(|_| input != query))
-            .chain(
-                runner_commands(Some(self.mode), Features::ALL)
-                    .filter(|_| self.modal == ClientModal::Console),
-            );
+            .chain(runner_commands(active, Features::ALL).filter(|_| active.is_some()));
         for cmd in words.filter(|word| prefix(word, query)).take(4) {
             let _ = write!(hint, "  {cmd}");
         }
         (!hint.is_empty()).then_some(hint)
     }
     pub fn matches(&self) -> Option<(usize, usize)> {
-        let c = self.text.cycle.as_ref()?;
+        let c = self.cycle.as_ref()?;
         Some((if c.index == 0 { c.count } else { c.index }, c.count))
     }
 }
@@ -245,19 +245,19 @@ mod tests {
         let mut ui = Interface::default();
         ui.text.insert("map _Me");
         for (i, name) in [(1, "surf_me"), (2, "surf_mellow"), (1, "surf_me")] {
-            ui.complete(&maps, &cfg, None);
+            ui.text.complete(ClientModal::Console, &maps, &cfg, None);
             assert_eq!(ui.text.input.as_str(), format!("map {name}"));
-            assert_eq!(ui.matches(), Some((i, 2)));
+            assert_eq!(ui.text.matches(), Some((i, 2)));
         }
         ui.text.text_key(KeyA, None, true);
         ui.text.insert("connect car");
         for n in [1, 2, 1] {
-            ui.complete(&maps, &cfg, None);
+            ui.text.complete(ClientModal::Console, &maps, &cfg, None);
             assert_eq!(ui.text.input.as_str(), format!("connect 127.0.0.1:2702{n}"));
-            assert_eq!(ui.matches(), Some((n, 2)));
+            assert_eq!(ui.text.matches(), Some((n, 2)));
         }
         ui.text.insert("4");
-        assert_eq!(ui.matches(), None);
+        assert_eq!(ui.text.matches(), None);
         Ok(())
     }
 
@@ -373,16 +373,14 @@ mod tests {
                 "!style Low-Grav",
             ),
         ] {
-            let mut ui = Interface {
-                modal: panel,
-                ..Default::default()
-            };
+            let mut ui = Interface::default();
             ui.text.insert(input);
-            ui.complete(&[], &ClientConfig::default(), Some((mode, f)));
+            ui.text
+                .complete(panel, &[], &ClientConfig::default(), Some((mode, f)));
             assert_eq!(ui.text.input.as_str(), result);
             if matches!(input, "!wrs" | "/wrb") {
                 assert_eq!(
-                    ui.matches(),
+                    ui.text.matches(),
                     if mode == Mode::Surf {
                         Some((1, 1))
                     } else {

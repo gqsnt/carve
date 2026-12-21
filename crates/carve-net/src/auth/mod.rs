@@ -18,8 +18,8 @@ use std::net::SocketAddr;
 mod credential;
 mod resume;
 pub use credential::{
-    Claim, ClaimScope, Issuer, IssuerKey, Policy, SigningKey, Ticket, Validity, parse_public_key,
-    state_matches,
+    Claim, ClaimScope, Issuer, IssuerKey, IssuerPin, Policy, SigningKey, Ticket, Validity,
+    parse_public_key, state_matches,
 };
 pub use resume::{
     Credentials, HubTrust, RESUME_TTL, Reentry, Resume, ResumeRoute, ServerKey, session_base,

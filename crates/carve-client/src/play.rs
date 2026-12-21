@@ -545,17 +545,14 @@ impl PreparedScene {
                 .map(Box::new);
             game.bind_audio();
         }
+        let mut ui = Interface::default();
         for line in &o.commands {
             ensure!(game.enqueue(line), "invalid startup command");
             // A local --command !bot owns the pointer just like a typed
             // request. Never change capture on an incoming camera update.
-            let request = Intent::Command(*line);
-            if let Some(owner) = request.command_owner(game.stance()) {
-                game.controls.route(owner);
-            }
+            ui.accepted(&mut game, Intent::command(*line), Instant::now());
         }
 
-        let mut ui = Interface::default();
         ui.chat.cfg = o.profile.data.chat.clone();
         game.set_ssj(o.profile.data.ssj)?;
         ui.chat.sync(&mut game)?;
@@ -623,10 +620,13 @@ impl Play {
         PreparedScene::load(o, gpu, format, size, None, &running)?.join(o, running)
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) -> Result<()> {
+        if self.size != size {
+            self.ui.invalidate_frame();
+        }
         self.size = size;
         // Clean has no HUD resources to refresh. Catch up on the first
         // visible view or explicitly opened editor, even after a resize.
-        if self.ui.needs_viewport(self.game.controls.scores) {
+        if self.ui.needs_viewport(&self.game.controls) {
             self.hud.sync_viewport(gpu, size, self.ui.mode_hud.scale)?;
         }
         Ok(())
@@ -647,9 +647,9 @@ impl Play {
         cam
     }
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
-        crate::render::hud::Scrub::flush(&mut self.game, &mut self.ui);
+        crate::interface::Scrub::flush(&mut self.game, &mut self.ui);
         let n = self.game.advance(delta, paused)?;
-        crate::render::hud::Scrub::reconcile(&self.game, &mut self.ui);
+        crate::interface::Scrub::reconcile(&self.game, &mut self.ui);
         // A preloaded world has no age until activation. Drawing a frozen
         // frame again while textures stream must not change its grading.
         if !paused || !self.game.can_pause() {
@@ -671,7 +671,7 @@ impl Play {
         menu.apply_audio(self.game.sound.as_deref_mut());
         self.fov = menu.options.fov;
         self.world.set_exposure(menu.options.exposure);
-        menu.sync(&mut self.game, &self.ui);
+        menu.sync(&mut self.game);
     }
     /// Prime software pipelines on the disposable loading target, even on an empty map.
     pub fn warm_frame(
@@ -716,7 +716,7 @@ impl Play {
         self.world.prepare(gpu, camera);
         self.actors
             .prepare(gpu, &self.game, camera, self.size[1], &self.ui);
-        if settings.is_some() || self.ui.needs_viewport(self.game.controls.scores) {
+        if settings.is_some() || self.ui.needs_viewport(&self.game.controls) {
             self.hud
                 .sync_viewport(gpu, self.size, self.ui.mode_hud.scale)?;
         }
@@ -744,7 +744,7 @@ impl Play {
         self.prepare_frame(gpu, settings.as_deref())?;
         let id = self.submit_prepared(gpu, color, depth, writes)?;
         if let Some(menu) = settings {
-            self.hud.publish_settings(menu);
+            menu.submitted(self.hud.menu_geometry(), self.size, Some(&self.game));
         }
         Ok(id)
     }
@@ -777,8 +777,9 @@ impl Play {
         let id = self.submit_view(gpu, color, depth, writes, |pass| {
             self.actors.draw(pass, &self.world);
         })?;
-        if self.ui.in_studio() || self.game.controls.scores {
-            self.hud.publish_studio();
+        if !self.paused() {
+            self.ui
+                .submitted(self.hud.geometry(), &self.game, self.size);
         }
         self.ui.draws =
             self.world.plan.draws.len() + self.actors.draws() + usize::from(self.hud.visible());
@@ -802,7 +803,7 @@ impl Play {
         }
     }
     pub fn paused(&self) -> bool {
-        self.ui.modal() == ClientModal::Lobby
+        self.game.controls.modal() == ClientModal::Lobby
     }
     pub fn report(&self, gpu: &Gpu) {
         if self.game.view.hud.watching.is_some() {

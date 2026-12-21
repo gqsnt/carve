@@ -1,6 +1,7 @@
 //! Render identical specimens over four backgrounds. Classify pixels from
 //! geometry and atlas coverage only, independently of the observed RGB.
 use super::*;
+use crate::interface::Scrub;
 use carve_sim::buttons::*;
 
 #[derive(Default)]
@@ -516,7 +517,7 @@ impl Hud {
         ui.edit_hud();
         ui.mode_hud = ModeHud::normal(mode, true).full(mode, true);
         self.prepare(gpu, g, ui);
-        self.publish_studio();
+        ui.submitted(self.geometry(), g, self.viewport);
         for r in [
             Region::Timer,
             Region::State,
@@ -528,30 +529,31 @@ impl Hud {
             Region::Chat,
             Region::Card,
         ] {
-            assert!(self.boxes[r as usize][2] > 0., "{r:?}");
+            assert!(ui.frame.boxes[r as usize][2] > 0., "{r:?}");
         }
         assert!(!crate::interface::studio::NAMES.contains(&"Standings"));
         let mut profile = crate::config::Profile::load(None, false).unwrap();
+        let boxes = ui.frame.boxes;
         for r in [Region::Actions, Region::Turn, Region::Timer, Region::Split] {
-            let [x, y, w, h] = self.boxes[r as usize];
-            ui.studio_press(size, &self.boxes, [x + w, y + h], &mut profile);
+            let [x, y, w, h] = ui.frame.boxes[r as usize];
+            ui.studio_press(size, &boxes, [x + w, y + h], &mut profile);
             assert_eq!(ui.studio.selected, r as usize, "corner of {r:?}");
             ui.studio.release();
         }
-        let [x, y, w, h] = self.boxes[Region::Speed as usize];
+        let [x, y, w, h] = ui.frame.boxes[Region::Speed as usize];
         let at = [x + w * 0.5, y + h * 0.5];
-        ui.studio_press(size, &self.boxes, at, &mut profile);
+        ui.studio_press(size, &boxes, at, &mut profile);
         ui.studio_drag(size, [at[0] - size[1] * 0.08, at[1] - size[1] * 0.1]);
         ui.studio.release();
-        let visible = self.boxes;
+        let visible = ui.frame.boxes;
         // Discard the first layout after the drag. Only a submitted frame
         // may move the hit regions used by pointer events.
         self.prepare(gpu, g, ui);
-        assert_eq!(self.boxes, visible);
-        assert_ne!(self.prepared_boxes, visible);
+        assert_eq!(ui.frame.boxes, visible);
+        assert_ne!(self.geometry().boxes, visible);
         self.prepare(gpu, g, ui);
-        self.publish_studio();
-        let [u, v, ..] = self.boxes[Region::Speed as usize];
+        ui.submitted(self.geometry(), g, self.viewport);
+        let [u, v, ..] = ui.frame.boxes[Region::Speed as usize];
         assert!((x - u - size[1] * 0.08).abs() < 1. && (y - v - size[1] * 0.1).abs() < 1.);
         ui.close_studio(false);
         g.view = original;

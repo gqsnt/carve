@@ -727,7 +727,8 @@ fn map_help_render() -> Result<()> {
             }
             .into(),
         );
-        hud.menu_frame(&gpu, &mut lobby, &target.color, &target.depth)?;
+        let (_, layout) = hud.menu_frame(&gpu, &lobby, &target.color, &target.depth)?;
+        assert!(lobby.submitted(layout, [w, h], None));
         assert_eq!(lobby.hits.len(), 3);
         target.save(
             &gpu,

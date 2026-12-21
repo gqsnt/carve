@@ -151,7 +151,7 @@ fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
                         let (_, arena, _) = crate::play::load(&options, &mut level)?;
                         assert_eq!(arena.identity.content(), dest.identity.content());
                         game.controls.key(tab, true);
-                        assert_eq!(game.controls.owner, InputOwner::Peek);
+                        assert_eq!(game.controls.owner(), InputOwner::Peek);
                         game.prepared(Prepared {
                             destination: offer.destination,
                             ready: true,
@@ -188,8 +188,8 @@ fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
         assert_ne!(game.view.world_epoch, initial);
         assert_eq!(game.arena.name, dest.name);
         ui.configure_hud(&mut game, Default::default())?;
-        assert!(game.controls.scores);
-        assert_eq!(game.controls.owner, InputOwner::Peek);
+        assert!(game.controls.scores());
+        assert_eq!(game.controls.owner(), InputOwner::Peek);
         assert_eq!(ui.flow.peek(), 1.);
         if blur {
             game.controls.clear();
@@ -197,8 +197,8 @@ fn tab_survives_two_real_commits_until_release_or_blur() -> Result<()> {
             game.controls.key(tab, false);
         }
         ui.update(&game, Duration::from_millis(150));
-        assert_eq!(game.controls.owner, InputOwner::Play);
-        assert!(!game.controls.scores);
+        assert_eq!(game.controls.owner(), InputOwner::Play);
+        assert!(!game.controls.scores());
         assert_eq!(ui.flow.peek(), 0.);
     }
     assert_eq!(hub.traffic().transfers, 2);
@@ -544,8 +544,8 @@ fn roundtrip(stance: carve_plugins::Stance) -> Result<()> {
             maps[id - 1].identity.content()
         );
         assert_eq!(play.game.resume().and_then(|r| r.session_id()), Some(sid));
-        assert_eq!(play.ui.modal(), ClientModal::Play);
-        assert_eq!(play.game.controls.owner, InputOwner::Play);
+        assert_eq!(play.game.controls.modal(), ClientModal::Play);
+        assert_eq!(play.game.controls.owner(), InputOwner::Play);
         gpu.wait(play.frame(&gpu, &target.color, &target.depth)?)?;
         let start = Instant::now();
         while play.game.status().is_none() || play.game.hub().is_none() {
@@ -606,8 +606,8 @@ fn roundtrip(stance: carve_plugins::Stance) -> Result<()> {
                 assert!(!transfer.poll(play, &m.options, &gpu, Target::FORMAT)?);
                 assert!(transfer.take_failure().is_none() && transfer.progress().is_none());
                 assert!(m.dialog.is_none());
-                assert_eq!(play.ui.modal(), ClientModal::Play);
-                assert_eq!(play.game.controls.owner, owner);
+                assert_eq!(play.game.controls.modal(), ClientModal::Play);
+                assert_eq!(play.game.controls.owner(), owner);
                 thread::sleep(delta);
                 Ok(())
             };
@@ -625,10 +625,10 @@ fn roundtrip(stance: carve_plugins::Stance) -> Result<()> {
                         assert!(w.scene.is_some());
                         // A modal or a stuck input owner would consume TAB.
                         play.game.controls.key(Key::code(Tab), true);
-                        assert!(play.game.controls.scores);
+                        assert!(play.game.controls.scores());
                         play.game.controls.key(Key::code(Tab), false);
-                        assert!(!play.game.controls.scores);
-                        assert_eq!(play.game.controls.owner, owner);
+                        assert!(!play.game.controls.scores());
+                        assert_eq!(play.game.controls.owner(), owner);
                         ready_frames += 1;
                     }
                 }
@@ -738,7 +738,7 @@ fn signed_cross_channel_watch_resyncs_modal_peek_and_ordinary_play() -> Result<(
                     Phase::Prepare if !prepared => {
                         if owner != InputOwner::Play {
                             game.controls.key(tab, true);
-                            assert!(game.controls.scores);
+                            assert!(game.controls.scores());
                         }
                         ui.open(&mut game, modal);
                         ui.open(&mut game, ClientModal::Lobby);
@@ -763,14 +763,14 @@ fn signed_cross_channel_watch_resyncs_modal_peek_and_ordinary_play() -> Result<(
         }
         ui.arrive(&mut game);
         ui.configure_hud(&mut game, Default::default())?;
-        assert_eq!(ui.modal(), ClientModal::Play);
+        assert_eq!(game.controls.modal(), ClientModal::Play);
         assert!(!ui.in_studio());
-        assert_eq!(game.controls.owner, owner, "destination {to:?}");
-        assert_eq!(game.controls.scores, owner != InputOwner::Play);
+        assert_eq!(game.controls.owner(), owner, "destination {to:?}");
+        assert_eq!(game.controls.scores(), owner != InputOwner::Play);
         game.controls.key(tab, false);
-        assert!(!game.controls.scores);
+        assert!(!game.controls.scores());
         if owner == InputOwner::Watch {
-            assert_eq!(game.controls.owner, owner);
+            assert_eq!(game.controls.owner(), owner);
         }
     }
     drop((target, game, hub));
@@ -795,7 +795,7 @@ fn deep_run_pointer_repeat_palette_and_board_lifecycle() -> Result<()> {
     let mut m = Lobby::new(
         Options::parse(vec!["--no-config".into(), "--no-game".into()])?.context("options")?,
     );
-    m.live.sync(&game, &ui);
+    m.live.sync(&game);
     m.palette(true);
     let at = Instant::now();
     let i = m
@@ -808,45 +808,43 @@ fn deep_run_pointer_repeat_palette_and_board_lifecycle() -> Result<()> {
         .context("practice command")?;
     m.palette.as_mut().context("palette")?.selected = i;
     let action = m.key(Enter, None, false);
-    assert_eq!(action, Intent::Command(carve_net::Text::from("!p")?));
-    assert_eq!(ui.protection.request(&game, action, None, at), Intent::None);
-    assert_eq!(ui.protection.prompt(at), Some(Confirmation::Repeat));
+    assert_eq!(action, Intent::command(carve_net::Text::from("!p")?));
+    assert_eq!(game.request(action, None, at), Intent::None);
+    assert_eq!(game.controls.confirmation(at), Some(Confirmation::Repeat));
     assert!(m.palette.is_some());
     let repeat = m.key(Enter, None, false);
     assert_eq!(
-        ui.protection
-            .request(&game, repeat, None, at + Duration::from_millis(320)),
+        game.request(repeat, None, at + Duration::from_millis(320)),
         action
     );
     m.accept_palette();
     assert!(m.palette.is_none());
 
-    let spec = Intent::Command(carve_net::Text::from("!spec live 3")?);
+    let spec = Intent::command(carve_net::Text::from("!spec live 3")?);
     for released in [true, false] {
         game.controls.key(Key::code(Tab), true);
-        game.controls.score_pointer = true;
-        assert_eq!(ui.protection.request(&game, spec, None, at), Intent::None);
-        assert_eq!(ui.protection.prompt(at), Some(Confirmation::Repeat));
+        game.controls.unlock_scores();
+        assert_eq!(game.request(spec, None, at), Intent::None);
+        assert_eq!(game.controls.confirmation(at), Some(Confirmation::Repeat));
         if released {
             game.controls.key(Key::code(Tab), false);
         } else {
             game.view.world_epoch += 1;
         }
-        ui.protection
-            .score_state(game.controls.scores, game.view.world_epoch);
-        assert_eq!(ui.protection.prompt(at), None);
+        assert_eq!(game.poll_protection(at), Intent::None);
+        assert_eq!(game.controls.confirmation(at), None);
         game.controls.clear();
     }
     ui.open(&mut game, ClientModal::Lobby);
     m.watch_requested(game.view.view_epoch);
     assert!(m.watch_pending());
     m.resume(&mut ui, &mut game);
-    assert_eq!(game.controls.owner, InputOwner::Watch);
-    assert_eq!(ui.modal(), ClientModal::Play);
+    assert_eq!(game.controls.owner(), InputOwner::Watch);
+    assert_eq!(game.controls.modal(), ClientModal::Play);
     assert!(!m.watch_pending());
     ui.open(&mut game, ClientModal::Lobby);
     m.resume(&mut ui, &mut game);
-    assert_eq!(game.controls.owner, InputOwner::Play);
+    assert_eq!(game.controls.owner(), InputOwner::Play);
     drop((game, hub));
     fs::remove_dir_all(dir)?;
     Ok(())
@@ -913,16 +911,16 @@ fn live_escape_and_editor_dismissals_are_synchronous_while_tab_retains_the_cross
         ui.update(&game, Duration::ZERO);
         assert!(ui.finish.centered(false).is_some());
         game.controls.key(tab, true);
-        assert!(ui.finish.centered(game.controls.scores).is_none());
+        assert!(ui.finish.centered(game.controls.scores()).is_none());
         game.controls.key(tab, false);
-        assert!(ui.finish.centered(game.controls.scores).is_some());
+        assert!(ui.finish.centered(game.controls.scores()).is_some());
         if modal == ClientModal::Lobby {
             game.controls.key(tab, true);
             let event = crate::input::Event::Pause;
             assert_eq!(ui.event(&mut game, event), Intent::Overlay);
         }
         ui.open(&mut game, modal);
-        assert!(!game.controls.scores);
+        assert!(!game.controls.scores());
         assert!(ui.finish.centered(false).is_none());
         game.controls.key(tab, false);
         ui.open(&mut game, ClientModal::Play);
@@ -942,7 +940,7 @@ fn live_escape_and_editor_dismissals_are_synchronous_while_tab_retains_the_cross
         let mut ui = Interface::default();
         ui.update(&game, Duration::ZERO);
         assert!(ui.finish.last.is_some());
-        ui.dispatched(&Intent::Command(carve_net::Text::from(line)?));
+        ui.dispatched(&mut game, &Intent::command(carve_net::Text::from(line)?));
         ui.update(&game, Duration::ZERO);
         assert!(ui.finish.centered(false).is_none(), "{line}");
         assert!(ui.finish.last.is_some(), "unconfirmed {line}");
@@ -1023,6 +1021,13 @@ fn mid_session_steam_change_keeps_active_hub_preflight_bound() -> Result<()> {
         }
         thread::sleep(Duration::from_millis(1));
     };
+    options.profile.data.auth = Some(crate::config::ClientAuth {
+        issuer_keys: vec![carve_net::auth::IssuerPin::new(
+            "carve-dev",
+            "dev",
+            &issuer.public_key(),
+        )],
+    });
     options.profile.data.auth_ticket = Some(ticket_path.clone());
     let route = guest_lease.preflight(offer);
     let level = thread::scope(|scope| -> Result<_> {

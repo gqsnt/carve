@@ -1,5 +1,6 @@
 //! Tick-locked measurements belong to the game. Interpolated presentation
 //! belongs to the interface. A catch-up frame can contain several ticks.
+pub(crate) const HUD_CADENCE_MS: u16 = 50;
 mod cadence;
 use cadence::{HudCadence, Sample};
 use carve_net::View;

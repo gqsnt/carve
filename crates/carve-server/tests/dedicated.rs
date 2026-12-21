@@ -1712,6 +1712,10 @@ fn ranked_bhop_prehops_clamp_in_prediction_and_on_the_server() -> Result<()> {
         assert!(runner.player.speed() > run_speed + 10.);
         assert_eq!(runner.phase(), Phase::Running);
         assert_eq!(client.view().hud.phase, Phase::Running);
+        assert_eq!(
+            client.context().context("missing live subject")?.attempt,
+            Some(runner.attempt())
+        );
         assert_eq!(client.stats().corrections, 0);
     }
     Ok(())

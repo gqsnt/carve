@@ -39,7 +39,7 @@ pub enum ToolAction {
 fn panel(args: Arguments<'_>) -> Result<Intent> {
     let mut line = Text::new();
     line.write_fmt(args).context("Command too long")?;
-    Ok(Intent::Panel(line))
+    Ok(Intent::panel(line))
 }
 
 impl Overlay {

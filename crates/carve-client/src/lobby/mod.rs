@@ -18,7 +18,7 @@ mod settings;
 use crate::{
     config::{Endpoint, OFFICIAL, Official},
     input::Key,
-    interface::{ClientModal, Intent, Interface},
+    interface::{ClientModal, Intent, Interface, MenuInput, ModalInput, TextPane},
     link::{Endpoint as Target, Link, Route as LinkRoute},
     options::{Options, Page},
 };
@@ -135,8 +135,8 @@ pub struct Lobby {
     probes: Vec<SocketAddr>,
     dns: dns::Discovery,
     pub tiers: u16,
-    pub metadata: Vec<carve_server::LocalMap>,
-    snapshot: Option<std::sync::mpsc::Receiver<Vec<carve_server::LocalMap>>>,
+    pub metadata: Vec<carve_server::LocalMapSummary>,
+    snapshot: Option<std::sync::mpsc::Receiver<Vec<carve_server::LocalMapSummary>>>,
     pub selected: usize,
     pub offset: usize,
     pub visible: usize,
@@ -146,6 +146,7 @@ pub struct Lobby {
     pub search: Text,
 
     pub direct: Text,
+    pub(crate) geometry_revision: u64,
     pub hits: Vec<Hit>,
     pub hover: Option<Action>,
     pub rows: Vec<BindRow>,
@@ -159,7 +160,7 @@ pub struct Lobby {
     drag: Option<(Setting, f32, f32)>,
     pub edit: Option<Setting>,
     pub value: Text,
-    pub console: Interface,
+    menu_input: Option<Box<MenuInput>>,
     pub note: Option<(String, bool)>,
     pub library_error: Option<String>,
     pub replies: Vec<Reply>,
@@ -177,13 +178,72 @@ impl Lobby {
         self.live.map.is_some()
     }
 
+    pub fn attach_console(&mut self, ui: &mut Interface) {
+        if let Some(menu) = self.menu_input.take() {
+            ui.inherit_console(menu.text);
+        }
+    }
+
+    pub fn detach_console(&mut self, ui: &mut Interface) {
+        self.menu_input = Some(Box::new(MenuInput::new(std::mem::take(&mut ui.text))));
+    }
+
+    pub fn input_mode(&self, focused: bool) -> ModalInput {
+        self.menu_input
+            .as_ref()
+            .map_or(ModalInput::Pointer, |menu| {
+                menu.input_mode(focused, self.editing())
+            })
+    }
+
     pub fn open_console(&mut self, enabled: bool) {
-        self.console.modal = if enabled {
-            ClientModal::Console
-        } else {
-            ClientModal::Play
-        };
-        self.console.text.clear_input();
+        if let Some(menu) = &mut self.menu_input
+            && menu.visible() != enabled
+        {
+            menu.show(enabled);
+            self.invalidate_geometry();
+        }
+    }
+
+    pub fn invalidate_geometry(&mut self) {
+        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.hits.clear();
+        self.hover = None;
+    }
+
+    /// The caller has submitted this frame. Discard output prepared for
+    /// another selection, interaction, viewport or scene.
+    pub fn submitted(
+        &mut self,
+        frame: &crate::render::hud::MenuOutput,
+        viewport: [u32; 2],
+        game: Option<&crate::game::Game>,
+    ) -> bool {
+        if !frame.current(self, viewport, game) {
+            return false;
+        }
+        self.hits.clone_from(&frame.hits);
+        self.selected = frame.selected;
+        self.offset = frame.offset;
+        self.visible = frame.visible;
+        if let Some(scroll) = self.dialog.as_mut().and_then(|d| d.scroll()) {
+            scroll.max = frame.max_scroll;
+            scroll.move_by(0);
+        }
+        true
+    }
+
+    pub fn console(&self) -> Option<&TextPane> {
+        self.menu_input
+            .as_ref()
+            .filter(|m| m.visible())
+            .map(|m| &m.text)
+    }
+
+    pub fn console_message(&mut self, line: &str) {
+        if let Some(menu) = &mut self.menu_input {
+            menu.text.message(line);
+        }
     }
 
     pub fn new(options: Options) -> Self {
@@ -219,6 +279,7 @@ impl Lobby {
             search: Text::new(),
 
             direct: Text::new(),
+            geometry_revision: 0,
             hits: Vec::with_capacity(MENU_HITS),
             hover: None,
             rows: vec![],
@@ -232,7 +293,7 @@ impl Lobby {
             drag: None,
             edit: None,
             value: Text::new(),
-            console: Interface::default(),
+            menu_input: Some(Box::new(MenuInput::new(TextPane::default()))),
             note: None,
             library_error: None,
             replies: Vec::new(),
@@ -242,8 +303,7 @@ impl Lobby {
             last_click: None,
             replace: false,
         };
-        menu.console
-            .message("map <name>   connect <host:port>   disconnect   quit");
+        menu.console_message("map <name>   connect <host:port>   disconnect   quit");
         menu.rescan();
         menu.open(page);
         menu.load_steam();
@@ -328,8 +388,7 @@ impl Lobby {
             _ => 0,
         };
         self.offset = 0;
-        self.hover = None;
-        self.hits.clear();
+        self.invalidate_geometry();
         self.edit = None;
         self.drag = None;
         self.conflict = None;
@@ -338,8 +397,7 @@ impl Lobby {
         self.last_click = None;
         self.note = None;
         self.replace = false;
-        self.console.modal = ClientModal::Play;
-        self.console.text.clear_input();
+        self.open_console(false);
         match page {
             _ if self.directory_page() => self.refresh(),
             Page::Settings if self.section == Section::Binds => self.section = Section::Game,
@@ -377,7 +435,7 @@ impl Lobby {
             if std::thread::Builder::new()
                 .name("carve-library".into())
                 .spawn(move || {
-                    if let Ok(data) = carve_server::local_library(&path) {
+                    if let Ok(data) = carve_server::local_map_summaries(&path) {
                         let _ = send.send(
                             names
                                 .iter()
@@ -766,7 +824,6 @@ impl Lobby {
             Ok(())
         })?;
         let options = self.options.profile.data.hud.options;
-        self.console.options = options;
         Ok(if panel == ClientModal::Chat {
             options.chat_height
         } else {
@@ -849,11 +906,7 @@ impl Lobby {
             Action::Go => return self.go(),
             Action::Quit => return Ok(Intent::Quit),
             Action::Console if self.has_session() => return Ok(Intent::Console),
-            Action::Console => {
-                self.console.options = self.options.profile.data.hud.options;
-                self.console.modal = ClientModal::Console;
-                self.console.text.clear_input();
-            }
+            Action::Console => self.open_console(true),
             Action::Volume(channel, percent) => {
                 self.options.profile.update(|c| {
                     *channel.slider(&mut c.audio) = percent;
@@ -992,8 +1045,7 @@ impl Lobby {
                     .copied()
                     .context("No matching action")?;
                 let palette = self.palette.take();
-                self.hits.clear();
-                self.hover = None;
+                self.invalidate_geometry();
                 let intent = self.act(entry.action)?;
                 // Delay removal until the command passes Run Protection.
                 if intent.protected() && self.has_session() {
@@ -1148,6 +1200,45 @@ mod tests {
     }
 
     #[test]
+    fn a_single_editor_moves_between_menu_and_play_with_history_and_cursor() -> Result<()> {
+        use winit::keyboard::KeyCode::*;
+        let mut lobby =
+            Lobby::new(Options::parse(vec!["--no-config".into(), "--no-game".into()])?.unwrap());
+        lobby.open_console(true);
+        lobby.insert("clear");
+        assert_eq!(lobby.key(Enter, None, false), Intent::None);
+        lobby.insert("café");
+        lobby.key(ArrowLeft, None, false);
+        let mut ui = Interface::default();
+        ui.message("ready");
+        lobby.attach_console(&mut ui);
+        assert!(lobby.menu_input.is_none());
+        assert_eq!(ui.text.spans(), ("caf", "é", false));
+        ui.text.history(ArrowUp);
+        assert_eq!(ui.text.input.as_str(), "clear");
+        ui.text.history(ArrowDown);
+        assert_eq!(ui.text.input.as_str(), "café");
+        ui.text.remember(Text::from("!p")?);
+        lobby.detach_console(&mut ui);
+        lobby.open_console(true);
+        assert_eq!(lobby.input_mode(false), ModalInput::Pointer);
+        assert_eq!(lobby.input_mode(true), ModalInput::Text);
+        lobby.key(ArrowUp, None, false);
+        assert_eq!(lobby.console().unwrap().input.as_str(), "!p");
+        assert!(
+            lobby
+                .console()
+                .unwrap()
+                .log
+                .iter()
+                .any(|line| line.as_str() == "ready")
+        );
+        lobby.key(ArrowUp, None, false);
+        assert_eq!(lobby.console().unwrap().input.as_str(), "clear");
+        Ok(())
+    }
+
+    #[test]
     fn quick_height_cycles_only_the_active_editor() -> Result<()> {
         let mut lobby =
             Lobby::new(Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.unwrap());
@@ -1160,7 +1251,10 @@ mod tests {
             let third = lobby.cycle_height(panel)?;
             assert!(second != original && second != third && third != original);
             assert_eq!(lobby.cycle_height(panel)?, original);
-            assert_eq!(lobby.console.options, before);
+            lobby.open_console(true);
+            assert!(lobby.console().is_some());
+            assert_eq!(lobby.input_mode(true), ModalInput::Text);
+            lobby.open_console(false);
             assert_eq!(lobby.options.profile.data.hud.options, before);
         }
         Ok(())

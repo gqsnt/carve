@@ -37,44 +37,7 @@ impl PhysicalInput {
     }
 }
 
-const PRACTICE_RECLAIM_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
-
 impl Controls {
-    /// Arm one-shot recapture after an explicit local `!p` from Spectate.
-    /// Rejected requests leave stance in Spectate so Watch keeps ownership;
-    /// unsolicited lost-target disconnects never arm this window.
-    pub fn arm_practice_reclaim(&mut self, now: std::time::Instant) {
-        self.practice_reclaim = Some(now + PRACTICE_RECLAIM_WINDOW);
-    }
-
-    pub fn cancel_practice_reclaim(&mut self) {
-        self.practice_reclaim = None;
-    }
-
-    pub fn confirm_practice_reclaim(
-        &mut self,
-        stance: carve_plugins::Stance,
-        in_play_modal: bool,
-        now: std::time::Instant,
-    ) -> bool {
-        let Some(deadline) = self.practice_reclaim else {
-            return false;
-        };
-        if self.owner != InputOwner::Watch || !in_play_modal || now > deadline {
-            self.practice_reclaim = None;
-            return false;
-        }
-        if stance == carve_plugins::Stance::Practice {
-            self.practice_reclaim = None;
-            self.route(InputOwner::Play);
-            return true;
-        }
-        if stance == carve_plugins::Stance::Run {
-            self.practice_reclaim = None;
-        }
-        false
-    }
-
     fn reclaims_play(&self, key: Key) -> bool {
         let bound = self.bound_key(key);
         self.bindings.entries.iter().any(|e| {
@@ -83,7 +46,7 @@ impl Controls {
                     Action::Hold(_) | Action::Select(_) => true,
                     Action::Command(cmd) => carve_net::Text::from(cmd)
                         .ok()
-                        .is_none_or(|line| !crate::interface::Intent::Command(line).watch()),
+                        .is_none_or(|line| !crate::interface::Intent::command(line).watch()),
                     _ => false,
                 }
         })
@@ -93,11 +56,11 @@ impl Controls {
     /// movement, weapon, or non-watch play input may reclaim Play, never an
     /// unsolicited snapshot.
     pub fn play_press(&mut self, key: Key, stance: carve_plugins::Stance) -> Option<Event> {
-        if self.owner == InputOwner::Watch
+        if self.owner() == InputOwner::Watch
             && stance != carve_plugins::Stance::Spectate
             && self.reclaims_play(key)
         {
-            self.route(InputOwner::Play);
+            self.reclaim_play();
         }
         self.key(key, true)
     }
@@ -116,38 +79,30 @@ impl Controls {
         } else {
             Key::WHEEL_DOWN
         };
-        if self.owner == InputOwner::Watch
+        if self.owner() == InputOwner::Watch
             && stance != carve_plugins::Stance::Spectate
             && self.reclaims_play(key.chord(mods))
         {
-            self.route(InputOwner::Play);
+            self.reclaim_play();
         }
         self.wheel_chord(delta, mods)
     }
 
     /// Only accepted presses survive the loading overlay. A release there
     /// (or a focus loss) removes the key before destination activation.
-    pub fn arrive(&mut self, watching: bool) {
+    pub(crate) fn restore_score_keys(&mut self) {
         for e in &mut self.bindings.entries {
             if matches!(e.action, Action::Scores) {
                 e.down = self.physical.scores.contains(&e.key);
             }
         }
-        self.route(if watching {
-            InputOwner::Watch
-        } else {
-            InputOwner::Peek
-        });
     }
 
-    pub fn route(&mut self, owner: InputOwner) {
-        self.practice_reclaim = None;
+    /// Reconcile accepted physical presses with an already resolved owner.
+    pub(crate) fn reconcile_keys(&mut self, owner: InputOwner) -> bool {
         let [pitch, yaw] = self.look();
         self.aim(pitch, yaw);
-        self.owner = owner;
-        self.score_page = 0;
-        self.scores = false;
-        self.score_pointer = false;
+        let mut scores = false;
         self.held = 0;
         self.pressed = 0;
         self.released = 0;
@@ -158,7 +113,7 @@ impl Controls {
                 && matches!(e.action, Action::Scores)
                 && matches!(owner, InputOwner::Peek | InputOwner::Watch)
             {
-                self.scores = true;
+                scores = true;
                 continue;
             }
             e.down = false;
@@ -173,11 +128,10 @@ impl Controls {
                 e.down = true;
             }
         }
-        if owner == InputOwner::Peek && !self.scores {
-            self.owner = InputOwner::Play;
-        } else if owner == InputOwner::Watch {
+        if owner == InputOwner::Watch {
             self.physical.directions.clear();
         }
+        scores
     }
 }
 
@@ -198,23 +152,23 @@ mod tests {
                 } else {
                     owner
                 };
-                assert!(c.scores);
-                assert_eq!(c.owner, held);
-                c.route(c.owner);
-                assert!(c.scores);
-                assert_eq!(c.owner, held);
+                assert!(c.scores());
+                assert_eq!(c.owner(), held);
+                c.route(c.owner());
+                assert!(c.scores());
+                assert_eq!(c.owner(), held);
                 if blur {
                     c.clear();
                 } else {
                     c.key(Key::code(Tab), false);
                 }
-                assert!(!c.scores);
-                assert_eq!(c.owner, owner);
+                assert!(!c.scores());
+                assert_eq!(c.owner(), owner);
                 c.key(Key::code(Tab), true);
-                assert!(c.scores);
+                assert!(c.scores());
                 c.key(Key::code(Tab), false);
-                assert!(!c.scores);
-                assert_eq!(c.owner, owner);
+                assert!(!c.scores());
+                assert_eq!(c.owner(), owner);
             }
         }
     }
@@ -282,9 +236,9 @@ mod tests {
         c.route(InputOwner::Watch);
         for down in [true, false] {
             c.key(Key::code(Tab), down);
-            assert_eq!(c.scores, down);
-            assert_eq!(c.owner, InputOwner::Watch);
-            assert!(!c.owner.captures());
+            assert_eq!(c.scores(), down);
+            assert_eq!(c.owner(), InputOwner::Watch);
+            assert!(!c.owner().captures());
         }
     }
 
@@ -324,10 +278,10 @@ mod tests {
                 c.play_press(key, Stance::Spectate);
                 c.key(key, false);
                 assert_eq!(c.buttons(), 0);
-                assert_eq!(c.owner, InputOwner::Watch);
+                assert_eq!(c.owner(), InputOwner::Watch);
                 c.play_press(key, stance);
                 c.key(key, false);
-                assert_eq!(c.owner, InputOwner::Play);
+                assert_eq!(c.owner(), InputOwner::Play);
                 assert_eq!(
                     c.sample_mode(Mode::Bhop, false, TickRate::Hundred).buttons,
                     Equip::Knife.bits()

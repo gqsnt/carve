@@ -213,14 +213,7 @@ impl Lobby {
     }
 
     pub fn resume(&mut self, ui: &mut crate::interface::Interface, game: &mut crate::game::Game) {
-        ui.open(game, crate::interface::ClientModal::Play);
-        if let Some((epoch, since)) = self.browse.watch.take()
-            && epoch == game.view.view_epoch
-            && since.elapsed() < Duration::from_secs(8)
-        {
-            ui.wait_for_camera(game, since, true, None);
-            game.controls.route(crate::input::InputOwner::Watch);
-        }
+        ui.resume_menu(game, self.browse.watch.take());
     }
 
     pub fn watch_pending(&self) -> bool {
@@ -358,8 +351,7 @@ impl Lobby {
                 _ => return,
             }
             self.offset = 0;
-            self.hover = None;
-            self.hits.clear();
+            self.invalidate_geometry();
         } else if let Some(carve_net::browse::Response {
             serial,
             page: Reply::Notice(text),
@@ -508,7 +500,7 @@ impl Lobby {
                 let cmd = Text::from(&format!("!nominate {map}"))
                     .ok()
                     .context("Map name too long")?;
-                return Ok(Intent::Panel(cmd));
+                return Ok(Intent::panel(cmd));
             }
             Find => {
                 let input = self.browse.jump.trim();

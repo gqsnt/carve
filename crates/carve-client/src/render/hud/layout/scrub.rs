@@ -1,26 +1,13 @@
 //! Transport geometry, availability and hit tests all use the same action
 //! list. Only the cursor's latest requested tick waits behind an ACK.
 use super::*;
-use crate::{
-    input::InputOwner,
-    interface::{Intent, SeekDrag},
-};
+use crate::interface::{Scrub, scrub::stages};
+#[cfg(test)]
+use crate::{input::InputOwner, interface::Intent};
 use arrayvec::ArrayVec;
-use carve_net::{ReplayTimeline, Text};
-use winit::keyboard::KeyCode;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Scrub {
-    Back,
-    Pause,
-    Step,
-    Speed(u8),
-    Stage(i8),
-    Tick(u32),
-    Practice,
-    Cycle(bool),
-    Exit,
-}
+use carve_net::ReplayTimeline;
+#[cfg(test)]
+use carve_net::Text;
 
 type Rect = [f32; 4];
 
@@ -28,6 +15,7 @@ fn inside([x, y, w, h]: Rect, [u, v]: [f32; 2]) -> bool {
     (x..x + w).contains(&u) && (y..y + h).contains(&v)
 }
 
+#[derive(Clone)]
 struct Bar {
     frame: Rect,
     track: Rect,
@@ -77,34 +65,16 @@ impl Bar {
     }
 }
 
-fn stages(g: &Game) -> &[u32] {
-    if g.view.hud.stages <= 1 {
-        return &[];
-    }
-    g.watch_meta().map_or(&[], |m| m.stage_ticks.as_slice())
-}
-
-fn stage_tick(g: &Game, dir: i8) -> Option<u32> {
-    let ticks = stages(g);
-    let at = g.view.playback?.tick;
-    let current = ticks.partition_point(|&t| t <= at);
-    match dir {
-        1 => ticks.get(current).copied(),
-        -1 if current == 1 => Some(0),
-        -1 => ticks.get(current.checked_sub(2)?).copied(),
-        _ => None,
-    }
-}
-
+#[derive(Clone)]
 struct Switcher {
     frame: Rect,
     buttons: [(Scrub, Rect); 3],
 }
 
 impl Switcher {
-    fn visible(g: &Game, ui: &Interface) -> bool {
-        g.controls.scores
-            && ui.modal() == ClientModal::Play
+    fn visible(g: &Game) -> bool {
+        g.controls.scores()
+            && g.controls.modal() == ClientModal::Play
             && g.view.focus.is_some()
             && g.view.playback.is_none()
     }
@@ -123,179 +93,60 @@ impl Switcher {
     }
 }
 
-impl Scrub {
-    pub fn visible(g: &Game, ui: &Interface) -> bool {
-        ui.modal() == ClientModal::Play
-            && g.view
+/// The displayed transport owns the exact bounds used for hit testing.
+/// New stage metadata cannot shift active buttons before submission.
+#[derive(Clone, Default)]
+pub(crate) struct Transport {
+    bar: Option<(Bar, u32)>,
+    switcher: Option<Switcher>,
+    focus: Option<u64>,
+}
+
+impl Transport {
+    pub(crate) fn new(g: &Game, ui: &Interface, size: [f32; 2]) -> Self {
+        Self {
+            bar: g
+                .view
                 .playback
-                .is_some_and(|p| g.controls.scores || (!ui.cinema() && p.quarters == 0))
-    }
-
-    pub(super) fn top(g: &Game, ui: &Interface, size: [f32; 2]) -> Option<f32> {
-        Self::visible(g, ui).then(|| Bar::new(g, size).frame[1])
-    }
-    pub fn key(k: KeyCode) -> Option<Self> {
-        use KeyCode::*;
-        Some(match k {
-            ArrowLeft | Comma => Self::Back,
-            ArrowRight | Period => Self::Step,
-            Space => Self::Pause,
-            PageUp => Self::Stage(-1),
-            PageDown => Self::Stage(1),
-            Home => Self::Tick(0),
-            End => Self::Tick(u32::MAX),
-            _ => return None,
-        })
-    }
-
-    pub fn shortcut(g: &Game, k: KeyCode) -> Option<Self> {
-        if g.view.playback.is_some() {
-            Self::key(k)
-        } else if g.view.focus.is_some() && matches!(k, KeyCode::ArrowLeft | KeyCode::ArrowRight) {
-            Some(Self::Cycle(k == KeyCode::ArrowRight))
-        } else {
-            None
+                .filter(|_| Scrub::visible(g, ui))
+                .map(|t| (Bar::new(g, size), t.last)),
+            switcher: Switcher::visible(g).then(|| Switcher::new(size)),
+            focus: g.watch_meta().map(|m| m.focus_epoch),
         }
     }
-
-    fn enabled(self, g: &Game) -> bool {
-        match self {
-            Self::Practice => g.features().practice,
-            Self::Cycle(_) => g.watch_meta().is_some_and(|m| m.eligible_live_count > 1),
-            Self::Stage(d) => stage_tick(g, d).is_some(),
-            _ => true,
-        }
-    }
-
-    pub fn intent(self, g: &Game) -> Intent {
-        if !self.enabled(g) {
-            return Intent::None;
-        }
-        let cmd = match self {
-            Self::Cycle(true) => label!("!spec live next"),
-            Self::Cycle(false) => label!("!spec live prev"),
-            Self::Exit => label!("!spec off"),
-            Self::Practice => label!("!p"),
-            Self::Pause => label!("!seek pause"),
-            Self::Back => label!("!seek back"),
-            Self::Step => label!("!seek step"),
-            Self::Speed(q) => label!("!seek speed {}", f32::from(q) / 4.),
-            Self::Stage(d) => {
-                let Some(tick) = stage_tick(g, d) else {
-                    return Intent::None;
-                };
-                label!("!seek tick {tick}")
+    pub(crate) fn current(&self, g: &Game, ui: &Interface) -> bool {
+        self.focus == g.watch_meta().map(|m| m.focus_epoch)
+            && if let Some((_, last)) = self.bar {
+                Scrub::visible(g, ui) && g.view.playback.is_some_and(|p| p.last == last)
+            } else {
+                self.switcher.is_some() && Switcher::visible(g)
             }
-            Self::Tick(t) => label!(
-                "!seek tick {}",
-                t.min(g.view.playback.map_or(0, |p| p.last))
-            ),
-        };
-        Text::from(&cmd).map_or(Intent::None, Intent::Command)
     }
-
-    pub fn hit(g: &Game, ui: &Interface, size: [f32; 2], p: [f32; 2]) -> Option<Self> {
-        if Self::visible(g, ui) {
-            let bar = Bar::new(g, size);
+    pub(crate) fn tick(&self, x: f32) -> Option<u32> {
+        self.bar.as_ref().map(|(bar, last)| bar.tick(x, *last))
+    }
+    pub(crate) fn hit(&self, p: [f32; 2]) -> Option<Scrub> {
+        let actions = if let Some((bar, last)) = &self.bar {
             if inside(bar.track, p) {
-                return Some(Self::Tick(bar.tick(p[0], g.view.playback?.last)));
+                return Some(Scrub::Tick(bar.tick(p[0], *last)));
             }
-            bar.actions
-                .into_iter()
-                .find(|(_, r)| inside(*r, p))
-                .map(|(a, _)| a)
-        } else if Switcher::visible(g, ui) {
-            Switcher::new(size)
-                .buttons
-                .into_iter()
-                .find(|(_, r)| inside(*r, p))
-                .map(|(a, _)| a)
+            bar.actions.as_slice()
         } else {
-            None
-        }
+            &self.switcher.as_ref()?.buttons[..]
+        };
+        actions.iter().find(|(_, r)| inside(*r, p)).map(|(a, _)| *a)
+    }
+}
+
+impl Scrub {
+    pub(super) fn top(g: &Game, ui: &Interface, size: [f32; 2]) -> Option<f32> {
+        Self::visible(g, ui).then_some(size[1] - 96.)
+    }
+    #[cfg(test)]
+    pub(crate) fn hit(g: &Game, ui: &Interface, size: [f32; 2], p: [f32; 2]) -> Option<Self> {
+        Transport::new(g, ui, size).hit(p)
     }
 
-    pub fn press(self, g: &mut Game, ui: &mut Interface) -> Intent {
-        g.controls.cancel_practice_reclaim();
-        ui.seek = None;
-        if let Self::Tick(tick) = self
-            && let Some(p) = g.view.playback
-            && Self::visible(g, ui)
-        {
-            ui.seek = Some(SeekDrag {
-                view: g.view.view_epoch,
-                world: g.view.world_epoch,
-                focus: g.watch_meta().map(|m| m.focus_epoch),
-                last: p.last,
-                tick,
-                pending: true,
-                held: true,
-            });
-            Intent::None
-        } else {
-            self.intent(g)
-        }
-    }
-
-    pub fn drag(g: &Game, ui: &mut Interface, size: [f32; 2], x: f32) {
-        Self::reconcile(g, ui);
-        if let Some(d) = &mut ui.seek
-            && d.held
-        {
-            let tick = Bar::new(g, size).tick(x, d.last);
-            d.pending |= d.tick != tick;
-            d.tick = tick;
-        }
-    }
-
-    pub fn release(ui: &mut Interface) {
-        if let Some(d) = &mut ui.seek {
-            d.held = false;
-            if !d.pending {
-                ui.seek = None;
-            }
-        }
-    }
-    pub fn cancel(ui: &mut Interface) {
-        ui.seek = None;
-    }
-
-    pub fn reconcile(g: &Game, ui: &mut Interface) {
-        let Some(d) = ui.seek else { return };
-        if !Self::visible(g, ui)
-            || g.controls.owner != InputOwner::Watch
-            || d.world != g.view.world_epoch
-            || d.focus.is_none() && d.view != g.view.view_epoch
-            || g.view.playback.is_none_or(|t| t.last != d.last)
-            || g.watch_meta()
-                .is_some_and(|m| d.focus.is_some_and(|f| f != m.focus_epoch))
-        {
-            ui.seek = None;
-        } else if let Some(d) = &mut ui.seek
-            && d.focus.is_none()
-        {
-            d.focus = g.watch_meta().map(|m| m.focus_epoch);
-        }
-    }
-
-    pub(crate) fn flush(g: &mut Game, ui: &mut Interface) {
-        Self::reconcile(g, ui);
-        let Some(d) = &mut ui.seek else { return };
-        if !d.pending || !g.seek_ready() {
-            return;
-        }
-        // Metadata and the cursor travel on different lanes. Wait for a
-        // matching focus before addressing another seek to a new view epoch.
-        if d.focus.is_none() || g.watch_meta().is_none() {
-            return;
-        }
-        if g.enqueue(&label!("!seek tick {}", d.tick)) {
-            d.pending = false;
-            if !d.held {
-                ui.seek = None;
-            }
-        }
-    }
     fn label(self, paused: bool) -> &'static str {
         match self {
             Self::Cycle(false) => "◀ Prev (←)",
@@ -323,21 +174,22 @@ impl Scrub {
 }
 
 impl Canvas<'_> {
-    pub(super) fn dock(&mut self, g: &Game, ui: &Interface) {
+    pub(super) fn dock(&mut self, g: &Game, ui: &Interface) -> Transport {
         let halo = self.halo;
         self.halo = false;
-        if Scrub::visible(g, ui)
+        let dock = Transport::new(g, ui, self.size);
+        if let Some((bar, _)) = &dock.bar
             && let Some(t) = g.view.playback
         {
-            self.transport(g, ui, t);
-        } else if Switcher::visible(g, ui) {
-            self.switcher(g);
+            self.transport(g, ui, t, bar);
+        } else if let Some(switcher) = &dock.switcher {
+            self.switcher(g, switcher);
         }
         self.halo = halo;
+        dock
     }
 
-    fn switcher(&mut self, g: &Game) {
-        let dock = Switcher::new(self.size);
+    fn switcher(&mut self, g: &Game, dock: &Switcher) {
         let [x, y, w, _] = dock.frame;
         self.modal(dock.frame);
         for (a, r) in dock.buttons {
@@ -393,8 +245,7 @@ impl Canvas<'_> {
         );
     }
 
-    fn transport(&mut self, g: &Game, ui: &Interface, t: ReplayTimeline) {
-        let bar = Bar::new(g, self.size);
+    fn transport(&mut self, g: &Game, ui: &Interface, t: ReplayTimeline, bar: &Bar) {
         self.modal(bar.frame);
         let [x, y, w, h] = bar.track;
         let mid = y + h / 2.;
@@ -421,7 +272,7 @@ impl Canvas<'_> {
         }
         self.rect([x + filled - 7., mid - 7., 14., 14.], 7., KEY);
         self.rect([x + filled - 5., mid - 5., 10., 10.], 5., PAPER);
-        for (a, r) in bar.actions {
+        for &(a, r) in &bar.actions {
             self.transport_button(g, a, r, t.quarters);
         }
     }

@@ -30,7 +30,8 @@ mod scrub;
 mod spectator;
 mod studio;
 pub(super) mod telemetry;
-pub use scrub::Scrub;
+use crate::interface::Scrub;
+pub(crate) use scrub::Transport;
 
 impl Canvas<'_> {
     pub(super) fn shrink_panel(&mut self, start: usize, anchor: [f32; 2], factor: f32) {
@@ -235,29 +236,27 @@ impl Canvas<'_> {
     fn anchor(&self, ui: &Interface, fraction: f32) -> f32 {
         self.size[0] * 0.5 + ui.options.safe_zone.width(self.size) * (fraction - 0.5)
     }
-    pub(super) fn layout(
-        &mut self,
-        g: &Game,
-        ui: &Interface,
-        boxes: &mut crate::interface::studio::Regions,
-    ) {
+    pub(super) fn layout(&mut self, g: &Game, ui: &Interface, frame: &mut super::FrameGeometry) {
+        let boxes = &mut frame.boxes;
         use crate::interface::studio::Region as R;
         let [w, h] = self.size;
         let m = &ui.mode_hud;
-        let board = g.controls.scores && ui.modal() == ClientModal::Play;
+        let board = g.controls.scores() && g.controls.modal() == ClientModal::Play;
         if ui.cinema() {
             if board {
-                self.standings(g, ui);
-                self.dock(g, ui);
+                frame.scores = Some(self.standings(g, ui));
+                frame.transport = self.dock(g, ui);
                 return;
             }
-            if ui.zone.active() && ui.modal() == ClientModal::Play {
+            if ui.zone.active() && g.controls.modal() == ClientModal::Play {
                 self.zone_editor(ui);
             }
             self.halo = false;
-            match ui.modal() {
+            match g.controls.modal() {
                 ClientModal::Chat => self.chat_panel(ui),
-                ClientModal::Console => self.console(ui),
+                ClientModal::Console => {
+                    self.console(&ui.text, ui.options.console_height, Some(g.mode()))
+                }
                 ClientModal::Play | ClientModal::Studio | ClientModal::Lobby => {}
             }
             return;
@@ -270,11 +269,11 @@ impl Canvas<'_> {
             }
             return;
         }
-        if ui.modal() == ClientModal::Lobby {
+        if g.controls.modal() == ClientModal::Lobby {
             return;
         }
         let preview = ui.in_studio();
-        let editing = matches!(ui.modal(), ClientModal::Chat | ClientModal::Console);
+        let editing = matches!(g.controls.modal(), ClientModal::Chat | ClientModal::Console);
         let peek = ui.flow.peek();
         if m.show_timer {
             self.group(ui, boxes, R::Timer, |c| c.timer(&r, g));
@@ -322,9 +321,9 @@ impl Canvas<'_> {
         if !preview && !board && ui.debug && w >= 940. && (watching || peek == 0.) {
             self.performance(g, ui);
         }
-        if ui.modal() == ClientModal::Play || preview {
+        if g.controls.modal() == ClientModal::Play || preview {
             if !board && watching {
-                self.dock(g, ui);
+                frame.transport = self.dock(g, ui);
             }
             if !board && m.show_chat {
                 let start = self.data.len();
@@ -352,16 +351,16 @@ impl Canvas<'_> {
             }
         }
         if board {
-            self.standings(g, ui);
-            self.dock(g, ui);
+            frame.scores = Some(self.standings(g, ui));
+            frame.transport = self.dock(g, ui);
             return;
         }
-        if ui.modal() == ClientModal::Play
-            && let Some(finish) = ui.finish.centered(g.controls.scores)
+        if g.controls.modal() == ClientModal::Play
+            && let Some(finish) = ui.finish.centered(g.controls.scores())
         {
             self.finish(g, finish);
         }
-        if ui.zone.active() && ui.modal() == ClientModal::Play {
+        if ui.zone.active() && g.controls.modal() == ClientModal::Play {
             self.zone_editor(ui);
         }
         self.halo = false;
@@ -369,9 +368,11 @@ impl Canvas<'_> {
             self.studio(ui, boxes);
             return;
         }
-        match ui.modal() {
+        match g.controls.modal() {
             ClientModal::Lobby | ClientModal::Studio => {}
-            ClientModal::Console => self.console(ui),
+            ClientModal::Console => {
+                self.console(&ui.text, ui.options.console_height, Some(g.mode()))
+            }
             ClientModal::Chat => self.chat_panel(ui),
             ClientModal::Play => {}
         }
@@ -420,37 +421,33 @@ impl Canvas<'_> {
     }
 }
 impl Canvas<'_> {
-    pub(super) fn console(&mut self, ui: &Interface) {
+    pub(super) fn console(
+        &mut self,
+        pane: &crate::interface::TextPane,
+        height: crate::config::Height,
+        mode: Option<carve_sim::Mode>,
+    ) {
         let [w, h] = self.size;
-        let full = ui.modal() == ClientModal::Console;
-        let [x, mut y, width, mut height] =
-            crate::chat::Geometry::console([w, h], ui.options.console_height).rect;
-        if !full {
-            height = 56.;
-            y = h - 183.;
-        }
-        self.modal([x, y, width, height]);
-        if full {
+        let [x, y, width, panel_h] = crate::chat::Geometry::console([w, h], height).rect;
+        self.modal([x, y, width, panel_h]);
+        {
             self.text(Body, "Console", x + 18., y + 24., MINT);
-            let tip = if ui.text.scroll > 0 {
+            let tip = if pane.scroll > 0 {
                 label!(
                     "{} earlier     PgDn   Newer     Ctrl+H   {:?}",
-                    ui.text.scroll,
-                    ui.options.console_height
+                    pane.scroll,
+                    height
                 )
             } else if width > 530. {
-                label!(
-                    "Tab   Complete     ↑ ↓   History     Ctrl+H   {:?}",
-                    ui.options.console_height
-                )
+                label!("Tab   Complete     ↑ ↓   History     Ctrl+H   {:?}", height)
             } else {
-                label!("Ctrl+H   {:?}", ui.options.console_height)
+                label!("Ctrl+H   {:?}", height)
             };
             self.right(Small, &tip, x + width - 18., y + 24., SUB);
             self.rect([x + 17., y + 47., width - 34., 1.], 0., LINE);
-            self.rect([x + 17., y + height - 53., width - 34., 1.], 0., LINE);
-            let mut ty = y + height - 75.;
-            if ui.text.log.is_empty() {
+            self.rect([x + 17., y + panel_h - 53., width - 34., 1.], 0., LINE);
+            let mut ty = y + panel_h - 75.;
+            if pane.log.is_empty() {
                 for msg in [
                     "Type !help for commands.",
                     "Use !r to restart, !save to mark a spot and !tele to return.",
@@ -460,8 +457,8 @@ impl Canvas<'_> {
                 }
             }
             let start = self.data.len();
-            let offset = ui.text.scroll_offset();
-            for (index, line) in ui.text.log.iter().rev().skip(offset as usize).enumerate() {
+            let offset = pane.scroll_offset();
+            for (index, line) in pane.log.iter().rev().skip(offset as usize).enumerate() {
                 let mut pieces = [""; 8];
                 let mut input = line.as_str();
                 let mut n = 0;
@@ -500,29 +497,34 @@ impl Canvas<'_> {
                     break;
                 }
             }
-            self.crop_lines(start, y + 53., y + height - 60.);
+            self.crop_lines(start, y + 53., y + panel_h - 60.);
         }
-        self.text_entry(ui, [x, y + height - 27., width], ">");
-        if let Some(hint) = ui.command_hint() {
-            let at = x + 49. + self.width(Mono, &ui.text.input);
+        self.text_entry(pane, [x, y + panel_h - 27., width], ">");
+        if let Some(hint) = pane.command_hint(mode) {
+            let at = x + 49. + self.width(Mono, &pane.input);
             if at < x + width - 120. {
                 self.text(
                     Small,
                     self.fit(Small, &hint, x + width - 25. - at),
                     at,
-                    y + height - 27.,
+                    y + panel_h - 27.,
                     SUB,
                 );
             }
         }
     }
 
-    fn text_entry(&mut self, ui: &Interface, [x, cy, width]: [f32; 3], prompt: &str) {
+    fn text_entry(
+        &mut self,
+        pane: &crate::interface::TextPane,
+        [x, cy, width]: [f32; 3],
+        prompt: &str,
+    ) {
         self.text(Body, prompt, x + 18., cy, MINT);
         let tx = x + 32. + self.width(Body, prompt);
-        let (mut text, suffix, selected) = ui.text.spans();
+        let (mut text, suffix, selected) = pane.spans();
         let mut limit = x + width - tx - 28.;
-        if let Some((index, total)) = ui.matches() {
+        if let Some((index, total)) = pane.matches() {
             let tip = if total > 0 {
                 label!("{index} / {total}")
             } else {

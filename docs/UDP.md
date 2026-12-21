@@ -41,7 +41,17 @@ To add pins or explicitly override a built-in pin, add a top-level table in `cli
 
 The Steam button starts a single-use loopback listener for up to 180 seconds. Only the public key, random state and port go to the browser. The client checks the returned CET3 signature against the pinned issuer and binds it to the fresh client key before saving. For local issuer tests, `auth_url` accepts HTTPS or HTTP on literal loopback with an explicit port. Changing the URL leaves the trusted issuer key unchanged. Keep `steam.ticket` private.
 
-Reissue CET2 tickets. The CET3 local ticket holds a private client seed. Only the signed certificate and fresh possession proof cross the encrypted connection. Configure trusted issuer public keys in `[auth]` or `[[auth.keys]]`. The exact signed pair `(iss, kid)` selects the issuer key. The server verifies the audience, assurance, name, issuer signature and client proof.
+The client uses the same pinned issuer set for the browser callback and each saved Steam ticket. Without an override, the bundled key is `carve-rs.dev` / `k1`. To rotate or self-host, set `auth.issuer_keys` in the client profile. This replaces the entire set. Supply one to 64 distinct `(iss, kid)` pairs with Ed25519 public keys. For an overlap, distribute both pins before changing the signer. Replace the placeholder below with the real replacement public key obtained from the issuer. Remove the retired entry after the transition. A ticket signed with a removed key requires a new sign-in.
+
+```toml
+[auth]
+issuer_keys = [
+  { iss = "carve-rs.dev", kid = "k1", pubkey_hex = "5c6fb4cb348fdeabd7cb9fb4a42f05305d123b957a878c1b225ca36b8c8e2412" },
+  { iss = "carve-rs.dev", kid = "k2", pubkey_hex = "<replacement public key as 64 hex digits>" },
+]
+```
+
+The server independently enforces its own issuer policy, revocations and sanctions. Reissue CET2 tickets. The CET3 local ticket holds a private client seed. Only the signed certificate and fresh possession proof cross the encrypted connection. Configure trusted issuer public keys in `[auth]` or `[[auth.keys]]`. The exact signed pair `(iss, kid)` selects the issuer key. The server verifies the audience, assurance, name, issuer signature and client proof.
 
 ```toml
 [auth]
@@ -78,13 +88,13 @@ The packet tags in order are Hello (1), Offer, Join, Reject, Input, State, Fragm
 
 State flag bit 2 and queue bit 7 are reserved and must be clear. The queue is bounded at 64. Ordered events carry notices and chat. Notice tone 7 and chat channel 3 are reserved. Timer tones 1–7 indicate start, split, finish, PR, WR, faster split and slower split. Tone 8 is reserved.
 
-The HUD uses 28 little-endian words and a four-byte change mask. On an unchanged delta, bit 7 of the baseline distance omits the HUD mask. Words 23 and 24 carry signed target differences in ms and u/s. Word 25 packs back and available time in deciseconds, low half first. Word 26 packs the stage and flags. The flag bits in order are rewinding, frozen, exact, approximate, slot, crossed teleport, before restart, target present and target speed present. Word 27 packs the noclip trigger-ignore bit (bit 0), the two-bit map timer kind (bits 1–2: 0 none, 1 active, 2 overtime, 3 vote), and the remaining timer seconds (bits 16–31); bits 3–15 are zero.
+The HUD uses 28 little-endian words and a four-byte change mask. On an unchanged delta, bit 7 of the baseline distance omits the HUD mask. Words 23 and 24 carry signed target differences in ms and u/s. Word 25 packs back and available time in deciseconds, low half first. Word 26 packs the stage and flags. The flag bits in order are rewinding, frozen, exact, approximate, slot, crossed teleport, before restart, target present and target speed present. Word 27 carries the noclip trigger preference in bit 0 for presentation. Only the V2 map checkpoint supplies the simulated flag (bit 13 of the flags field). Bits 1–2 of word 27 select the map timer kind (0 none, 1 active, 2 overtime, 3 vote). Bits 16–31 hold remaining seconds and must be zero for kind 0. Writers leave bits 3–15 zero. Readers ignore them.
 
 `carve-net` owns the eight presentation slots and all 24 signed scalar lanes, three per slot. The reliable definition list starts with the number of slots through the last definition. Each occupied slot contains its zero-based ID, order, accent, caption (up to 20 bytes), a one-byte `hints_len` and exactly 11 bytes of hints. Invalid lengths and truncation fail decoding. An unused slot takes one `0xff` byte. Eight maximum definitions take 289 payload bytes. A replay timeline carries no extra widget values.
 
 ### Reliable messages
 
-Thirteen base keys and seven optional extensions map to sparse wire tags. Tags 3, 4, 12 and 16–20 are reserved. Unknown keys receive selective acknowledgements without retaining a payload. The limits below apply before fragmentation.
+Thirteen base keys and eight optional extensions map to sparse wire tags. Tags 3, 4, 12 and 16–20 are reserved. Unknown keys receive selective acknowledgements without retaining a payload. The limits below apply before fragmentation.
 
 | Tag | Key | Sender | Maximum bytes |
 |---:|---|---|---:|
@@ -108,6 +118,9 @@ Thirteen base keys and seven optional extensions map to sparse wire tags. Tags 3
 | 25 | WatchMeta | Server | 4,096 |
 | 26 | WatchSamples | Server | 2,048 |
 | 27 | RunStatus | Server | 128 |
+| 28 | Ballot | Server | 512 |
+
+[Ballot](../crates/carve-net/src/ballot.rs) v1 belongs to the viewer’s world even while watching another runner. The header carries the version, world epoch and election ID followed by Closed (0), Extend (1) or Map (2). Active stages add the sample tick, remaining ticks, interval in ns, personal choice and two to five counted options. A choice of zero means uncast. The client discounts delivery age and advances its local countdown. Stage changes, personal choices and an explicit reliable Closed publish immediately. Tally changes alone follow roster cadence. Mapless admission retires the lane. TAB sends the stage and election ID with the vote. TAB Follow sends `!follow` so the server always selects the current head.
 
 [Watch](../crates/carve-net/src/watch.rs) v1 uses independent lanes for opt-in, focus and movement. A client sends WatchAsk on connection and when SSJ changes. WatchMeta identifies a world, view, source generation, selector and holder. Its focus epoch stays stable across seeks and changes on viewer replacement, including a new viewing of the same record. It supplies live runner count, ping and PR or exact replay duration and up to 512 stage ticks. Tick zero is implicit. Checkpoints never create stage marks.
 
@@ -145,7 +158,7 @@ Hello and public discovery always use public gravity. After the stateless cookie
 
 The Hub sets bit 31 of a nonzero transfer serial for automatic moves. The client prepares those scenes silently while gameplay continues. Explicit transfers use a clear high bit. Comparisons, preflight signatures and Enter use the entire serial in both cases. The CRV20 layout is unchanged.
 
-CRV20 keeps the original CRS2 course and brush digest on the wire. Upgrade the Hub and clients together for Bhop. Older clients predict the previous ground cap in single-launch starts. From 2.6d, those courses use a distinct movement digest for new leaderboards, certification and recordings. The archived verifier selects the cap from the recorded digest before applying commands and checks the board fingerprint independently. Other courses keep their previous identities.
+The live manifest and active course use the effective movement digest. This is separate from the composite rules manifest. Single-launch starts introduced a distinct identity in 2.6d. Peers that send their earlier course identity now fail that live check, so update the Hub and clients together. The archive verifier can select historical movement from the recorded digest before applying commands and checking the board fingerprint. All other courses retain their previous identity.
 
 Cold FastDL runs before admission. Requests identify the client version and allow ten seconds for response headers. Each body read has a five-second stall timeout, with no global body deadline. In-session Prepare allows 90 seconds for local-only destinations and 30 minutes for destinations advertising FastDL. The active connection must keep sending inputs or Lobby heartbeats. Ten seconds of silence expires that transport. Retiring a destination can also withdraw an offer. Once the server publishes Commit, Enter still has 12 seconds.
 
@@ -153,7 +166,7 @@ Automatic preparation shares a Hub-wide budget across prewarm and idle moves. It
 
 ### Context
 
-Each field starts with a one-byte tag and a two-byte little-endian length. Required tags are map (1), track (3), style (4), tick interval in ns (5) and maximum velocity (6). The optional, zero-length tag 19 marks a historical imported WR. Its absence clears the badge. Missing optional values clear previous fields. Unknown tags skip by length. Spectator changes coalesce at the source to one per second. Unknown reliable keys receive selective acknowledgements without retaining a payload.
+Each field starts with a one-byte tag and a two-byte little-endian length. Required tags are map (1), track (3), style (4), tick interval in ns (5) and maximum velocity (6). The optional, zero-length tag 19 marks a historical imported WR. Its absence clears the badge. Missing optional values clear previous fields. Unknown tags skip by length, including the retired vote tag 20. The world and view epochs (21, 22) are little-endian `u32` values. Zero is omitted and matches only zero. The viewer discards mismatched cards. Tag 23 carries the subject’s authoritative `u64` serial during a run, so a rearm can invalidate a pending gesture even across an identical HUD snapshot. A spectator never adopts another runner’s serial. Spectator changes coalesce at the source to one per second. Unknown reliable keys receive selective acknowledgements without retaining a payload.
 
 ## Socket budgets
 

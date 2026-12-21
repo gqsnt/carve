@@ -220,7 +220,7 @@ pub(super) fn frame(p: &mut Play, tag: &str) -> Result<()> {
         ui.mode_hud.show_vz = true; // Explicit opt-in alignment specimen.
         g.motion.vh = speed.parse()?;
     }
-    g.controls.scores = tag == "peek";
+    g.controls.preview_scores(tag == "peek");
     ui.update(g, Duration::from_millis(120));
     Ok(())
 }
@@ -272,7 +272,7 @@ fn feel_frames() -> Result<()> {
             let target = Target::new(&gpu, w, h)?;
             for tag in tags {
                 p.game.view = base;
-                p.game.controls.scores = false;
+                p.game.controls.preview_scores(false);
                 setup_card(&mut p)?;
                 frame(&mut p, tag)?;
                 let calls = p.hud.calls.get();

@@ -252,7 +252,7 @@ impl Canvas<'_> {
             self.text(Body, prompt, x + 18., y + h - 24., MINT);
             self.line([x + 77., y + h - 26.], [x + 81., y + h - 22.], 1.6, MINT);
             self.line([x + 81., y + h - 22.], [x + 85., y + h - 26.], 1.6, MINT);
-            self.text_entry(ui, [x + 74., y + h - 24., w - 148.], "");
+            self.text_entry(&ui.text, [x + 74., y + h - 24., w - 148.], "");
             self.rect(g.send(), 7., MINT);
             self.center(Body, "Send", x + w - 42., y + h - 24., DARK);
         }

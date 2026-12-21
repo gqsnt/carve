@@ -286,7 +286,7 @@ fn studio_draw_is_frozen_and_has_one_box_per_group() -> Result<()> {
             ui.mode_hud = ui.mode_hud.full(mode, watch);
             let mut paint = |g: &Game, ui: &Interface| {
                 data.clear();
-                let mut boxes = Regions::default();
+                let mut frame = crate::render::hud::FrameGeometry::default();
                 Canvas {
                     a: &a,
                     size,
@@ -295,8 +295,11 @@ fn studio_draw_is_frozen_and_has_one_box_per_group() -> Result<()> {
                     data: &mut data,
                     dropped: &mut dropped,
                 }
-                .layout(g, ui, &mut boxes);
-                (boxes, bytemuck::cast_slice::<Quad, u8>(&data).to_vec())
+                .layout(g, ui, &mut frame);
+                (
+                    frame.boxes,
+                    bytemuck::cast_slice::<Quad, u8>(&data).to_vec(),
+                )
             };
             let (boxes, bytes) = paint(&g, &ui);
             let at = |region: R| {
@@ -379,9 +382,10 @@ fn scaled_lane_preserves_gap_and_safe_inset() -> Result<()> {
                     for rail in [60, 100, 150, 175, 200] {
                         ui.mode_hud.layout.actions.percent = pad;
                         ui.mode_hud.layout.turn.percent = rail;
-                        let mut b = Regions::default();
+                        let mut frame = crate::render::hud::FrameGeometry::default();
                         c.data.clear();
-                        c.layout(&g, &ui, &mut b);
+                        c.layout(&g, &ui, &mut frame);
+                        let b = frame.boxes;
                         let [x, y, w, h] = b[R::Actions as usize];
                         let [u, v, t, k] = b[R::Turn as usize];
                         let right = c.anchor(&ui, 1.);

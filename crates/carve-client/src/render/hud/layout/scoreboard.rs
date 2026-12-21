@@ -21,7 +21,7 @@ pub enum ScoreAction {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Turn {
+pub(crate) enum Turn {
     Local(usize),
     Wire(bool),
 }
@@ -50,19 +50,6 @@ pub(crate) struct Scores {
 }
 
 impl Scores {
-    pub(crate) fn for_game(size: [f32; 2], g: &Game, ui: &Interface) -> Self {
-        let mut s = Self::new(
-            size,
-            g.scores(),
-            g.view.focus,
-            g.view.hud.watching.is_some(),
-            g.controls.score_page,
-        );
-        s.cards_epoch = g.view.world_epoch;
-        s.cards = cards::card_hits(size, g, ui);
-        s
-    }
-
     fn new(
         [w, h]: [f32; 2],
         board: Option<&Scoreboard>,
@@ -148,21 +135,12 @@ impl Scores {
         }
     }
 
-    pub(crate) fn apply(&self, g: &mut Game, forward: bool) {
-        if self.pages <= 1
-            || self.epoch != g.view.world_epoch
-            || g.scores()
-                .is_none_or(|b| b.page() != self.wire || b.world_epoch != self.epoch)
-        {
-            return;
-        }
-        g.controls.score_page = match self.turn(forward) {
-            Turn::Local(page) => page,
-            Turn::Wire(next) => {
-                g.turn_scores(next);
-                if next { 0 } else { usize::MAX }
-            }
-        };
+    pub(crate) fn turn_for(&self, g: &Game, forward: bool) -> Option<Turn> {
+        (self.pages > 1
+            && self.epoch == g.view.world_epoch
+            && g.scores()
+                .is_some_and(|b| b.page() == self.wire && b.world_epoch == self.epoch))
+        .then(|| self.turn(forward))
     }
 
     fn buttons(&self) -> [[f32; 4]; 2] {
@@ -238,10 +216,17 @@ fn chip(style: Style) -> &'static str {
 }
 
 impl Canvas<'_> {
-    pub(super) fn standings(&mut self, g: &Game, ui: &Interface) {
+    pub(super) fn standings(&mut self, g: &Game, ui: &Interface) -> Scores {
         self.halo = false;
-        self.score_cards(g, ui);
-        let layout = Scores::for_game(self.size, g, ui);
+        let mut layout = Scores::new(
+            self.size,
+            g.scores(),
+            g.view.focus,
+            g.view.hud.watching.is_some(),
+            g.controls.score_page(),
+        );
+        layout.cards_epoch = g.view.world_epoch;
+        layout.cards = self.score_cards(g, ui);
         let Scores {
             top,
             row,
@@ -442,6 +427,7 @@ impl Canvas<'_> {
                 );
             }
         }
+        layout
     }
 }
 
@@ -457,7 +443,8 @@ pub(super) fn run_status(row: &Standing) -> (ArrayString<256>, Color) {
         Phase::Running | Phase::Finished => (
             telemetry::clock(
                 u64::from(row.elapsed_ms) * 1_000_000,
-                (row.phase == Phase::Running).then_some(crate::config::HUD_CADENCE_MS),
+                (row.phase == Phase::Running)
+                    .then_some(crate::interface::telemetry::HUD_CADENCE_MS),
             ),
             if row.phase == Phase::Finished {
                 MINT
@@ -504,10 +491,10 @@ fn spec_uses_submitted_session_and_excludes_viewer_and_watchers() {
     let mut controls = Controls::default();
     let tab = Key::code(KeyCode::Tab);
     controls.key(tab, true);
-    assert!(controls.scores);
-    controls.score_pointer = true;
+    assert!(controls.scores());
+    controls.unlock_scores();
     controls.key(tab, false);
-    assert!(!controls.score_pointer && !controls.scores);
+    assert!(!controls.score_cursor() && !controls.scores());
 }
 
 #[test]

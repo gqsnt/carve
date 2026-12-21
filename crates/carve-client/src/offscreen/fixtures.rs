@@ -333,7 +333,7 @@ fn movement_hud_views() -> Result<()> {
                 gpu.check()?;
                 assert!(play.hud.visible());
                 if studio {
-                    assert!(play.hud.boxes[4][2] > 0.);
+                    assert!(play.ui.frame.boxes[4][2] > 0.);
                     play.ui.close_studio(false);
                 }
                 save(&o, &target, &gpu)?;

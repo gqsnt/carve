@@ -1,7 +1,7 @@
 //! Read-only projection of the CRV20 channel directory. Refreshing
 //! the model never opens a page or grabs focus.
 use super::*;
-use crate::{game::Game, interface::Interface};
+use crate::game::Game;
 use carve_net::{
     menu::{Choice, Kind, Selector, Sheet},
     world::{DirectoryRow, Navigate, flags},
@@ -55,14 +55,18 @@ impl Page {
         matches!(self, Self::HubMaps)
     }
     pub fn from_command(cmd: &str) -> Option<Self> {
-        use carve_plugins::command::{Action, CommandTable};
-        let cmd = CommandTable::parse(cmd).ok()?;
-        Some(match cmd.action {
-            Action::WorldRecord | Action::Top if cmd.args.is_empty() => Self::Ranks,
-            Action::Ghost if cmd.args.is_empty() => Self::Ghosts,
-            Action::Style if cmd.args.is_empty() => Self::Sheet(Kind::Styles),
+        Self::from_session(&crate::interface::SessionCommand::parse(
+            Text::from(cmd).ok()?,
+        )?)
+    }
+    pub fn from_session(cmd: &crate::interface::SessionCommand) -> Option<Self> {
+        use carve_plugins::command::Action;
+        Some(match cmd.action() {
+            Action::WorldRecord | Action::Top if cmd.args().is_empty() => Self::Ranks,
+            Action::Ghost if cmd.args().is_empty() => Self::Ghosts,
+            Action::Style if cmd.args().is_empty() => Self::Sheet(Kind::Styles),
             Action::Maps => Self::HubMaps,
-            Action::Saves if cmd.args.is_empty() => Self::Practice,
+            Action::Saves if cmd.args().is_empty() => Self::Practice,
             _ => return None,
         })
     }
@@ -120,7 +124,7 @@ impl Overlay {
     pub fn rows(&self) -> impl Iterator<Item = (usize, &Destination)> {
         self.worlds.iter().enumerate()
     }
-    pub fn sync(&mut self, g: &Game, ui: &Interface) {
+    pub fn sync(&mut self, g: &Game) {
         let h = g.view.hud;
         self.name = g
             .server_info()
@@ -137,7 +141,7 @@ impl Overlay {
         self.hidden = h.hidden;
         self.network = g.server_info().is_some();
         self.tools = g.tools().unwrap_or_default();
-        self.confirmation = ui.protection.prompt(Instant::now());
+        self.confirmation = g.controls.confirmation(Instant::now());
         self.status = g.status();
         self.directory(g.view.world_epoch, g.hub());
     }
@@ -164,7 +168,7 @@ impl Overlay {
 }
 
 impl Lobby {
-    pub fn sync(&mut self, g: &mut Game, ui: &Interface) {
+    pub fn sync(&mut self, g: &mut Game) {
         if self.live.epoch != g.view.world_epoch {
             self.live.sheet = None;
             self.live.previous = None;
@@ -180,7 +184,7 @@ impl Lobby {
         if let Err(e) = g.poll_menu() {
             self.error(e);
         }
-        self.live.sync(g, ui);
+        self.live.sync(g);
         self.sync_browse(g);
         if self.tool().is_some() {
             if self.tool() == Some(Tool::Checkpoints) && selected != self.live.tools.selected {

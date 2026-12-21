@@ -27,6 +27,23 @@ def optional_capabilities():
         print(f"{name} uses scoped ports ({len(paths)} source files)")
 
 
+def client_boundaries():
+    # Keep interactive state changes on the controller side of submission.
+    hud = Path("crates/carve-client/src/render/hud")
+    mutation = re.compile(r"&mut\s+(?:[\w:]+::)?(?:Lobby|Game|Interface|Controls)\b")
+    checked = 0
+    for path in sorted(hud.rglob("*.rs")):
+        if path.name in ("tests.rs", "geometry.rs", "qualification.rs") or "qualification" in path.parts:
+            continue
+        if mutation.search(path.read_text()):
+            raise ValueError(f"{path} borrows mutable client state in the renderer")
+        checked += 1
+    server = Path("crates/carve-server/src/lib.rs")
+    if re.search(r"pub\s+use\s+carve_db::", server.read_text()):
+        raise ValueError("the server facade must own local catalog summaries")
+    print(f"HUD controller boundary ({checked} source files) and local catalog facade")
+
+
 def check():
     manifests = sorted(Path("crates").glob("*/Cargo.toml"))
     if len(manifests) != 12:
@@ -45,6 +62,7 @@ def check():
         imports = sorted(k for k in package["dependencies"] if k.startswith("carve-"))
         print(path.parent.name, "->", ", ".join(imports) or "(leaf)")
     optional_capabilities()
+    client_boundaries()
     subprocess.run(["git", "diff", "--exit-code", BASE, "--", *FROZEN], check=True)
 
 

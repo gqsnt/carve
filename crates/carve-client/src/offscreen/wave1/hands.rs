@@ -18,7 +18,9 @@ impl Frame<'_> {
     fn boot(&self, hud: &mut Hud, menu: &mut Lobby, tag: &str) -> Result<()> {
         let [w, h] = self.size;
         let (gpu, target, out) = (self.gpu, &self.target, &self.out);
-        gpu.wait(hud.menu_frame(gpu, menu, &target.color, &target.depth)?)?;
+        let (id, layout) = hud.menu_frame(gpu, menu, &target.color, &target.depth)?;
+        assert!(menu.submitted(layout, self.size, None));
+        gpu.wait(id)?;
         let before = hud.calls.get();
         gpu.upload_counts();
         let mut prepared = Ok(());
@@ -60,13 +62,13 @@ impl Frame<'_> {
         let state = |p: &Play| {
             (
                 p.game.ticks,
-                p.game.attempt(),
+                p.game.local_generation(),
                 p.game.view.tick,
                 p.game.device_opens(),
-                p.ui.modal(),
+                p.game.controls.modal(),
                 p.ui.draws,
                 p.ui.text.log.len(),
-                p.hud.boxes,
+                p.ui.frame.boxes,
                 menu.as_deref().map(|m| {
                     (
                         m.live.request,
@@ -257,7 +259,7 @@ fn overlay_transitions(play: &mut Play, menu: &mut Lobby) -> Result<()> {
         let aim = play.game.controls.look();
         let start = Instant::now();
         menu.overlay(play, Page::Home);
-        menu.sync(&mut play.game, &play.ui);
+        menu.sync(&mut play.game);
         assert_eq!(play.game.controls.buttons(), 0);
         if i % 2 == 0 {
             play.game.controls.key(w, false);
@@ -267,7 +269,7 @@ fn overlay_transitions(play: &mut Play, menu: &mut Lobby) -> Result<()> {
         play.ui.open(&mut play.game, ClientModal::Play);
         samples.push(start.elapsed());
         let c = &mut play.game.controls;
-        assert_eq!(c.owner, InputOwner::Play);
+        assert_eq!(c.owner(), InputOwner::Play);
         assert_eq!(aim, c.look());
         assert_eq!(
             c.buttons(),
@@ -353,7 +355,7 @@ fn hands_course() -> Result<()> {
 fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str) -> Result<()> {
     for tag in ["start", "finish", "expired", "peek", "practice-end", "flow"] {
         p.game.view = base;
-        p.game.controls.scores = false;
+        p.game.controls.preview_scores(false);
         feel::setup_card(p)?;
         feel::frame(
             p,
@@ -395,7 +397,7 @@ fn course_frames(p: &mut Play, frame: &Frame, base: carve_net::View, mode: &str)
             p.ui.update(&p.game, Duration::ZERO);
         }
         assert_eq!(
-            p.ui.finish.centered(p.game.controls.scores).is_some(),
+            p.ui.finish.centered(p.game.controls.scores()).is_some(),
             matches!(tag, "finish" | "practice-end"),
             "{tag}"
         );
@@ -629,7 +631,7 @@ fn cinema_gallery() -> Result<()> {
                 }
                 p.ui.debug = true;
                 p.ui.crosshair = true;
-                p.game.controls.scores = true;
+                p.game.controls.preview_scores(true);
                 p.ui.update(&p.game, Duration::from_millis(100));
                 assert!(p.ui.cinema());
                 // Holding TAB is an explicit overlay even in Clean. Release
@@ -638,7 +640,7 @@ fn cinema_gallery() -> Result<()> {
                 if w > 192 {
                     p.hud.check_scoreboard(1, true)?;
                 }
-                p.game.controls.scores = false;
+                p.game.controls.preview_scores(false);
                 assert!(p.ui.cinema());
                 let uploads = p.hud.uploads;
                 gpu.upload_counts();
@@ -648,7 +650,7 @@ fn cinema_gallery() -> Result<()> {
                 frame.check(&mut p, &format!("{name}-clean"), None)?;
                 assert_eq!(p.hud.uploads, uploads);
                 println!("CINEMA {name} {w}x{h} resize_uploads=0 first_frame_uploads=0");
-                p.game.controls.scores = false;
+                p.game.controls.preview_scores(false);
                 if w > 192 {
                     p.ui.edit_hud();
                     assert!(p.ui.debug);
