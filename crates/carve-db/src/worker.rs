@@ -171,7 +171,7 @@ impl Drop for Queue {
 #[derive(Default)]
 struct Updates {
     retired: Option<Arc<Projection>>,
-    refresh: bool,
+    revisions: Revisions,
     done_edit: u64,
     next: Option<Arc<Projection>>,
     errors: VecDeque<String>,
@@ -200,9 +200,9 @@ impl Client {
         &mut self,
         data: &mut Arc<Projection>,
         edited: &mut Option<(u64, Vec<Zone>)>,
-    ) -> Result<bool> {
+    ) -> Result<Revisions> {
         // Never block a tick, even during publication of a new snapshot.
-        let (error, refresh) = match self.updates.try_lock() {
+        let (error, mut revisions) = match self.updates.try_lock() {
             Ok(mut updates) => {
                 if let Some(view) = updates.next.take() {
                     // The last strong reference to an old board is released
@@ -218,16 +218,17 @@ impl Client {
                 }
                 (
                     updates.errors.pop_front(),
-                    std::mem::take(&mut updates.refresh),
+                    std::mem::take(&mut updates.revisions),
                 )
             }
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(Revisions::default()),
             Err(_) => bail!("storage publication failed"),
         };
         if let Some(error) = error {
             bail!("storage failure  {error}")
         }
-        Ok(refresh)
+        revisions.through = data.epoch;
+        Ok(revisions)
     }
 }
 
@@ -433,13 +434,23 @@ fn deliver(tx: &Replies, credits: Vec<Credit>, results: Result<Vec<Outcome>>) {
     }
 }
 
-fn publish(output: &Delivery, view: &Arc<Projection>, refresh: bool) {
-    publish_ack(output, view, refresh, 0);
+fn publish(output: &Delivery, view: &Arc<Projection>, policy: bool) {
+    let changes = Revisions::access(policy);
+    publish_ack(output, view, &changes, None, 0);
 }
-fn publish_ack(output: &Delivery, view: &Arc<Projection>, refresh: bool, done_edit: u64) {
+fn publish_ack(
+    output: &Delivery,
+    view: &Arc<Projection>,
+    global: &Revisions,
+    local: Option<&Revisions>,
+    done_edit: u64,
+) {
     let (old, retired) = {
         let mut u = output.lock().unwrap_or_else(|e| e.into_inner());
-        u.refresh |= refresh;
+        u.revisions.merge(global);
+        if let Some(local) = local {
+            u.revisions.merge(local);
+        }
         u.done_edit = u.done_edit.max(done_edit);
         (u.next.replace(view.clone()), u.retired.take())
     };
@@ -616,7 +627,7 @@ fn live(map: MapId, data: Arc<Projection>, name: &str, revision: u32) -> Live {
         next_edit: 0,
         directory: Default::default(),
         history: vec![],
-        dirty: false,
+        dirty: Revisions::default(),
     }
 }
 fn start(
@@ -680,6 +691,8 @@ pub struct Counters {
     pub published: std::sync::atomic::AtomicI64,
     #[cfg(feature = "test-support")]
     pub fail_next_policy_read: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-support")]
+    pub fail_score_reads: std::sync::atomic::AtomicBool,
     #[cfg(feature = "test-support")]
     pub injected: std::sync::atomic::AtomicU64,
 }

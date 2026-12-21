@@ -19,7 +19,7 @@ const GATES: &str = "
 0 cp 5 116.06 -64 -10 117 64 100 0
 0 end 0 116.08 -64 -10 117 64 100 0";
 
-fn fixture() -> Result<(Map, Courses)> {
+pub(crate) fn fixture() -> Result<(Map, Courses)> {
     let mut b = CollisionBuilder::default();
     b.cuboid(
         Bounds::new(Vec3::splat(-2000.), Vec3::new(2000., 2000., 0.)),

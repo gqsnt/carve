@@ -45,7 +45,7 @@ fn volume(s: &Services<'_>, r: &Runner, args: &str) -> Result<(Zone, bool, bool)
         kind,
         number,
         branch,
-        track: r.track,
+        track: r.core.track,
         brush: 0,
         meta: ZoneMeta::default(),
         spawn: None,
@@ -185,32 +185,31 @@ pub(super) fn apply(s: &mut Services<'_>, r: &mut Runner, args: &str) -> Result<
         ensure!(changed, "zone not found");
     }
     // A deleted final bonus has no board. Main always exists.
-    if s.courses().track(r.track).is_none() {
-        r.track = 0;
-        r.board.track = 0;
+    if s.courses().track(r.core.track).is_none() {
+        r.core.track = 0;
+        r.core.board.track = 0;
     }
     // Let the editor move directly to the next mark. Their run is
     // invalid until an explicit restart, even if they are in a start.
-    r.active = s.shared.courses.clone();
-    r.competition = s.shared.competition.clone();
-    r.pinned = false;
-    r.layout = s.shared.epoch;
-    r.inputs.restart();
+    r.core.active = s.shared.courses.clone();
+    r.core.competition = s.shared.competition.clone();
+    r.core.pinned = false;
+    r.core.layout = s.shared.epoch;
+    r.core.inputs.restart();
     r.practice();
     r.practice.clear();
-    r.replay_bookmark = None;
-    r.pending_replay = None;
-    r.clear_comparisons();
-    r.board.rules = s
-        .course(r.track)?
-        .board_rules(s.setup().mode, 0, r.board.style);
-    r.board.stage = 0;
-    r.branch = 0;
-    r.wr_ns = None;
-    r.pr_ns = None;
-    r.lines = Default::default();
-    r.card.historical = false;
-    r.card.holder = None;
+    r.replays.replay_bookmark = None;
+    r.replays.pending_replay = None;
+    r.replays.clear_comparisons();
+    r.core.board.rules = s
+        .course(r.core.track)?
+        .board_rules(s.setup().mode, 0, r.core.board.style);
+    r.core.board.stage = 0;
+    r.core.branch = 0;
+    r.standing.pr_ns = None;
+    r.standing.lines = Default::default();
+    r.standing.card.historical = false;
+    r.standing.card.holder = None;
     let reverted = delete
         && !z.kind.movement()
         && !matches!(

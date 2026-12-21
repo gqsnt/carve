@@ -49,10 +49,6 @@ impl ReplayTarget {
     }
 
     /// The last row is tried first. Only Next has alternate candidates.
-    pub(super) fn resolve(self, db: &dyn BoardReader, r: &Runner) -> Result<Vec<Record>> {
-        self.resolve_for(db, r.board, r.id)
-    }
-
     pub(super) fn resolve_for(
         self,
         db: &dyn BoardReader,

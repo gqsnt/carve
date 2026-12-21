@@ -1603,7 +1603,7 @@ impl Endpoint {
                 let Some(p) = &mut self.peers[i] else {
                     continue;
                 };
-                if self.server.session(i).is_some_and(|s| s.runner.hidden) {
+                if self.server.session(i).is_some_and(|s| s.runner.hidden()) {
                     continue;
                 }
                 let candidate = if let Some(roster) = &common {

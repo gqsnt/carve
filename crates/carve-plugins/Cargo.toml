@@ -26,4 +26,5 @@ crc32fast.workspace = true
 allocation-counter = "0.8"
 
 [features]
+test-support = []
 experimental-extensions = ["dep:carve-ext-abi", "dep:carve-extensions"]

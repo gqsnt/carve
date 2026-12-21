@@ -335,7 +335,7 @@ impl ServerRuntime {
         Self::on_socket(server, UdpSocket::bind(bind)?, name)
     }
     pub fn on_socket(mut server: World, socket: UdpSocket, name: &str) -> Result<Self> {
-        server.prepare_network()?;
+        server.prepare_network(None)?;
         let rotation = Rotation::resident(&server, name);
         let net = Network {
             socket,

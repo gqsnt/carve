@@ -28,7 +28,7 @@ pub struct Receipt {
 impl Receipt {
     pub fn durable_wr(&self) -> Option<(carve_db::RecordId, carve_db::Run)> {
         let outcome = self.result.as_ref().ok()?;
-        if !outcome.world_record {
+        if outcome.pending_review || !outcome.world_record {
             return None;
         }
         Some((outcome.saved?, self.pending.record.run))
@@ -64,7 +64,9 @@ impl Receipt {
     }
 
     pub fn publish(&self, runner: &mut Runner) {
-        if let Ok(result) = self.result {
+        if let Ok(result) = self.result
+            && !result.pending_review
+        {
             let record = &self.pending.record;
             if result.world_record {
                 record.apply(runner);
@@ -250,12 +252,12 @@ impl Host {
         let outcome = match &receipt.result {
             Ok(outcome) => *outcome,
             Err(e) => {
-                if r.pending_finish == Some(pending.id) {
-                    r.results.clear();
+                if r.core.pending_finish == Some(pending.id) {
+                    r.standing.results.clear();
                 }
                 if r.just_finished(pending.id) {
-                    r.timer.main.phase = Phase::Invalid;
-                    r.timer.comparison = None;
+                    r.core.timer.main.phase = Phase::Invalid;
+                    r.core.timer.comparison = None;
                 }
                 r.notify(Tone::Error, format_args!("Time not saved  •  {e}"));
                 bail!("record save failed: {e}");
@@ -263,7 +265,7 @@ impl Host {
         };
         if outcome.pending_review {
             r.notice(format_args!(
-                "WR saved • queued for verification  •  {}",
+                "WR candidate queued for verification  •  {}",
                 Time(run.elapsed_ns)
             ));
             return Ok(());
@@ -271,19 +273,19 @@ impl Host {
         // A restart, board change or reconnect must never restore the old
         // finish panel, overwrite an active split, or invalidate live play.
         if pending.main {
-            if r.board == run.board && r.pending_finish == Some(pending.id) {
+            if r.core.board == run.board && r.core.pending_finish == Some(pending.id) {
                 // A finish teleport may have already rearmed the timer.
                 // Only enrich the retained result, never the active run.
-                r.results.confirm(outcome);
+                r.standing.results.confirm(outcome);
             }
-            if r.board != run.board || !r.just_finished(pending.id) {
+            if r.core.board != run.board || !r.just_finished(pending.id) {
                 // Publication still refreshes the board. A superseded
                 // capture must not produce a new finish or command echo.
                 return Ok(());
             }
-        } else if r.board.stage != 0
-            || r.track != run.board.track
-            || r.board.style != run.board.style
+        } else if r.core.board.stage != 0
+            || r.core.track != run.board.track
+            || r.core.board.style != run.board.style
         {
             return Ok(());
         }
@@ -292,13 +294,13 @@ impl Host {
             shared: &mut self.shared,
         };
         let event = Event::Complete(run, outcome);
-        for plugin in &mut self.plugins {
-            plugin.on_event(&mut services, r, event)?;
+        let cue = records::resolve(&mut services, r, event)?.filter(|_| pending.main);
+        if let Some(cue) = cue {
+            r.emit_tone(pending.clock, cue);
         }
-        if pending.main
-            && let Some(cue) = event.cue(r)
-        {
-            r.emit_tone(pending.clock, cue, &mut self.plugins);
+        self.observers.deliver(r, Hook::Event(event));
+        if let Some(cue) = cue {
+            self.observers.deliver(r, Hook::Audio(cue));
         }
         Ok(())
     }
@@ -357,6 +359,57 @@ mod tests {
             sync: 0,
             finish_speed: Some(26000),
         }
+    }
+
+    #[test]
+    fn retained_candidate_is_never_an_awarded_record() -> Result<()> {
+        let (map, _) = trial::tests::fixture()?;
+        let mut h = Host::new(
+            &map,
+            Physics::BHOP,
+            Box::new(carve_db::Sqlite::memory()?),
+            "test",
+            42,
+            0,
+        )?;
+        let mut r = h.join(&map, "Candidate", false)?;
+        let run = Run {
+            player: r.id,
+            board: r.board(),
+            ..item()
+        };
+        let receipt = Receipt {
+            pending: Pending {
+                clock: 10,
+                id: 21,
+                failed: None,
+                main: true,
+                record: WorldRecord::new(run, &[]),
+            },
+            result: Ok(Outcome {
+                saved: Some(RecordId(7)),
+                previous_personal_ns: None,
+                previous_world_ns: None,
+                previous_personal_speed: None,
+                previous_world_speed: None,
+                pending_review: true,
+                world_record: false,
+            }),
+        };
+        r.core.pending_finish = Some(21);
+        r.core.timer.main.phase = Phase::Finished;
+        receipt.publish(&mut r);
+        h.confirm(&map, &mut r, &receipt)?;
+        assert!(
+            r.latest_notice()
+                .text
+                .starts_with("WR candidate queued for verification  •  ")
+        );
+        assert_eq!(r.latest_notice().tone, Tone::Reply);
+        assert!(r.timer_tone().is_none() && r.wr_ns().is_none() && r.pr_ns().is_none());
+        assert!(h.take_announcement().is_none() && receipt.detached_announcement().is_none());
+        assert!(receipt.durable_wr().is_none());
+        Ok(())
     }
 
     #[test]

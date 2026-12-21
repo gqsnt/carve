@@ -6,13 +6,23 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 pub(super) const PAGE: usize = 16 * 1024;
 // Main, section and input can all reach page boundaries together
 // at maximum population. Refill in batches, outside the bank lock.
-const FILL: usize = 3 * 500;
+// Keep one complete 512-player three-stream burst (24 MiB) ready at
+// the low watermark. This crate has no network dependency.
+const SLOTS: usize = 512;
+const FILL: usize = 3 * SLOTS + 32;
 const LOW: usize = FILL - 32;
 struct Bank {
     ready: Mutex<Vec<Vec<u8>>>,
     wake: Condvar,
 }
 impl Bank {
+    fn full() -> Self {
+        let ready = (0..FILL).map(|_| Vec::with_capacity(PAGE)).collect();
+        Self {
+            ready: Mutex::new(ready),
+            wake: Condvar::new(),
+        }
+    }
     fn refill(&self) {
         while let Ok(ready) = self.ready.lock() {
             let Ok(ready) = self.wake.wait_while(ready, |v| v.len() >= LOW) else {
@@ -52,12 +62,7 @@ impl Bank {
 }
 
 static BANK: LazyLock<Arc<Bank>> = LazyLock::new(|| {
-    let mut pages = Vec::with_capacity(FILL);
-    pages.extend((0..FILL).map(|_| Vec::with_capacity(PAGE)));
-    let bank = Arc::new(Bank {
-        ready: Mutex::new(pages),
-        wake: Condvar::new(),
-    });
+    let bank = Arc::new(Bank::full());
     let worker = bank.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("carve-capture".into())
@@ -150,4 +155,45 @@ impl Drop for Pages {
     fn drop(&mut self) {
         self.clear();
     }
+}
+
+#[test]
+fn full_synchronized_capture_bursts_are_allocation_free_and_exhaustion_is_clean() {
+    // Isolate from the background refill. No timing assumption about
+    // worker progress is needed to handle the simultaneous boundary.
+    let bank = Bank::full();
+    for players in [500, SLOTS] {
+        let mut pages = Vec::with_capacity(FILL);
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..3 * players {
+                pages.push(bank.take().unwrap());
+            }
+        });
+        assert_eq!(allocations.count_total, 0);
+        let spare = FILL - pages.len();
+        for _ in 0..spare {
+            pages.push(bank.take().unwrap());
+        }
+        assert!(bank.take().is_none());
+        for page in pages {
+            bank.put(page);
+        }
+        println!(
+            "capture burst {players} slots, {} simultaneous pages, {spare} spare, zero allocations",
+            3 * players
+        );
+    }
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..1024 {
+                    let mut page = bank.take().unwrap();
+                    assert!(page.is_empty());
+                    page.push(1);
+                    bank.put(page);
+                }
+            });
+        }
+    });
+    assert_eq!(bank.ready.lock().unwrap().len(), FILL);
 }

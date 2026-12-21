@@ -1224,7 +1224,7 @@ fn map_sheets_are_server_authorized() -> Result<()> {
             .session(id)
             .unwrap()
             .runner
-            .notice
+            .latest_notice()
             .text
             .contains("bhop_5")
     );

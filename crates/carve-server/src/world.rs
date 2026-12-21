@@ -93,7 +93,6 @@ pub struct World {
     pub(crate) map_index: menus::MapIndex,
     pub downloads: Vec<carve_net::Download>,
     pub auth: carve_net::auth::Policy,
-    network: Option<carve_plugins::NetworkCompetition>,
     pub(crate) admin: admin::Admin,
     policy: WorldPolicy,
     pub map_timer: carve_net::MapTimer,
@@ -106,6 +105,7 @@ pub struct World {
     pub(crate) clock: u32,
     pub(crate) eligible_live: u16,
     capacity: usize,
+    resync: bool,
 }
 
 pub type Server = World;
@@ -121,7 +121,7 @@ impl World {
         db: Box<dyn Store>,
         setup: Setup,
     ) -> Result<Self> {
-        Self::configured_capacity(arena, physics, db, setup, DEFAULT_CAPACITY, None)
+        Self::configured_capacity(arena, physics, db, setup, DEFAULT_CAPACITY)
     }
 
     pub(crate) fn configured_capacity(
@@ -130,7 +130,6 @@ impl World {
         db: Box<dyn Store>,
         setup: Setup,
         capacity: usize,
-        network: Option<carve_plugins::NetworkCompetition>,
     ) -> Result<Self> {
         ensure!(
             (1..=carve_net::MAX_RUNNERS).contains(&capacity),
@@ -143,7 +142,7 @@ impl World {
             id.directory,
             arena.map.collision.content.map_sha256,
         )?;
-        let mut host = Host::configured_in(
+        let mut host = Host::configured(
             &arena.map,
             physics,
             db,
@@ -151,7 +150,6 @@ impl World {
             id.directory,
             id.supplement,
             setup,
-            network,
         )?;
         host.set_playback_map(arena.clone());
         host.start_writer()?;
@@ -166,7 +164,6 @@ impl World {
             host,
             downloads: vec![],
             auth: Default::default(),
-            network,
             admin: Default::default(),
             policy: Default::default(),
             map_timer: Default::default(),
@@ -178,26 +175,38 @@ impl World {
             deferred_errors: 0,
             clock: 0,
             eligible_live: 0,
+            resync: false,
             capacity,
         })
     }
 
-    pub(crate) fn prepare_network(&mut self) -> Result<()> {
-        use carve_plugins::NetworkCompetition;
+    /// Both configured loaders and supplied worlds pass through this
+    /// operation. A second bind validates trust without resetting the rules.
+    pub(crate) fn prepare_network(&mut self, config: Option<&ServerConfig>) -> Result<()> {
         ensure!(self.online() == 0, "server already has local sessions");
-        self.auth.validate()?;
-        let trusted = self.auth.has_trusted_issuer();
-        let policy = self.network.unwrap_or(if trusted {
-            NetworkCompetition::Ranked
-        } else {
-            NetworkCompetition::Practice
+        let (auth, requested) = config.map_or((&self.auth, self.host.network_mode()), |c| {
+            (&c.auth.policy, c.competition)
         });
-        ensure!(
-            trusted || policy != NetworkCompetition::Ranked,
-            "ranked play requires a trusted issuer"
-        );
-        self.host.network(policy)?;
-        self.network = Some(policy);
+        let mode = crate::config::resolve_competition(auth, requested)?;
+        let policy = if let Some(c) = config
+            && mode == carve_plugins::NetworkCompetition::Ranked
+        {
+            ensure!(
+                c.hub
+                    .ruleset
+                    .as_ref()
+                    .is_none_or(|r| r.mode == self.host.setup().mode
+                        && r.tickrate == self.host.physics().rate),
+                "ranked Hub ruleset mismatch"
+            );
+            Some(c.ranked_policy(self.host.setup().features)?)
+        } else {
+            None
+        };
+        self.host.configure_network(mode, policy)?;
+        if let Some(c) = config {
+            self.auth = c.auth.policy.clone();
+        }
         Ok(())
     }
 
@@ -534,15 +543,30 @@ impl World {
     pub(crate) fn poll_storage(&mut self) -> Result<()> {
         // The worker may publish a committed policy change and a failure
         // from another request together. Apply the committed view in either case.
-        let result = self.host.backend().poll();
-        if !matches!(result, Ok(false)) {
+        let result = self.host.backend().poll_revisions();
+        let full = carve_db::Revisions::all();
+        let changed = if self.resync {
+            &full
+        } else {
+            result.as_ref().unwrap_or(&full)
+        };
+        if changed.policy() {
             self.enforce();
+        }
+        // The cursor has already moved. Retry the full read on the next
+        // turn if a downstream adapter cannot consume this publication.
+        self.resync = true;
+        if changed.course() {
             self.host
                 .refresh_courses(&self.arena.map, self.arena.identity.directory)?;
+        }
+        if changed.ranks() {
             for s in self.slots.iter_mut().flatten() {
-                self.host.refresh_ranks(&self.arena.map, &mut s.runner)?;
+                self.host
+                    .refresh_changed(&self.arena.map, &mut s.runner, changed)?;
             }
         }
+        self.resync = false;
         result.map(|_| ())
     }
 

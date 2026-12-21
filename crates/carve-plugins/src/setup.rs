@@ -60,6 +60,22 @@ impl Extensions {
     }
 }
 
+#[cfg(feature = "experimental-extensions")]
+impl Runner {
+    pub fn extension_dispatch_count(&self) -> u64 {
+        self.feedback.extension_dispatch_count()
+    }
+    pub fn widget_epoch(&self) -> u32 {
+        self.feedback.widget_epoch()
+    }
+    pub fn widgets(&self) -> &carve_ext_abi::Definitions {
+        self.feedback.widgets()
+    }
+    pub fn widget_values(&self) -> carve_ext_abi::Values {
+        self.feedback.widget_values()
+    }
+}
+
 #[cfg(not(feature = "experimental-extensions"))]
 impl Runner {
     pub fn extension_dispatch_count(&self) -> u64 {
@@ -103,6 +119,24 @@ pub struct Announcement {
     pub text: ArrayString<NOTICE_BYTES>,
 }
 
+impl Announcement {
+    pub(super) fn new(
+        topic: Topic,
+        tone: Tone,
+        except: Option<PlayerId>,
+        message: fmt::Arguments<'_>,
+    ) -> Self {
+        let mut note = PluginNotice::default();
+        let _ = note.write_fmt(message);
+        Self {
+            topic,
+            tone,
+            except,
+            text: note.text,
+        }
+    }
+}
+
 impl Services<'_> {
     pub fn setup(&self) -> &Setup {
         &self.shared.setup
@@ -119,14 +153,7 @@ impl Services<'_> {
         except: Option<PlayerId>,
         message: fmt::Arguments<'_>,
     ) {
-        let mut note = PluginNotice::default();
-        let _ = note.write_fmt(message);
-        self.shared.announcement = Some(Announcement {
-            topic,
-            tone,
-            except,
-            text: note.text,
-        });
+        self.shared.announcement = Some(Announcement::new(topic, tone, except, message));
     }
 }
 

@@ -1275,12 +1275,6 @@ fn aggregate_shedding_does_not_charge_late_siblings() -> Result<()> {
 
 #[test]
 fn quarantined_or_panicking_destination_never_steals_the_source_route() -> Result<()> {
-    struct Fault;
-    impl carve_plugins::Plugin for Fault {
-        fn on_join(&mut self, _: &mut carve_plugins::Services<'_>, _: &mut carve_plugins::Runner) {
-            panic!("injected destination join");
-        }
-    }
     for already_quarantined in [false, true] {
         let f = Fixture::new()?;
         let mut h = f.hub()?;
@@ -1305,7 +1299,7 @@ fn quarantined_or_panicking_destination_never_steals_the_source_route() -> Resul
         if already_quarantined {
             h.inject_panic(1);
         } else {
-            h.world_mut(1).host.register(Fault)?;
+            h.panic_on_admission(1);
         }
         let start = Instant::now();
         while r.transition().is_some() {

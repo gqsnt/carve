@@ -4,7 +4,7 @@ use carve_sim::{
     game::{MarkerKind, Pose},
 };
 
-const SAVE_LIMIT: usize = 15;
+pub(super) const SAVE_LIMIT: usize = 15;
 
 /// A location is a complete movement and trigger state. Pending delays
 /// are relative to the copied map clock and do not age in storage.
@@ -15,33 +15,6 @@ pub struct SaveInfo {
     pub elapsed_ns: u64,
     pub clocked: bool,
 }
-impl Runner {
-    pub fn practice_elapsed(&self) -> Option<u64> {
-        (self.phase() == Phase::Practice && self.timer.practice_clocked)
-            .then_some(self.timer.practice_elapsed_ns)
-    }
-
-    fn clock_for_save(&self) -> Option<u64> {
-        match self.phase() {
-            Phase::Running | Phase::Ready => Some(self.timer.main.elapsed),
-            Phase::Practice => self.practice_elapsed(),
-            _ => None,
-        }
-    }
-
-    fn relocate(&mut self, s: &Services<'_>) -> Result<()> {
-        self.timer.relocate(
-            s.course(self.track)?,
-            s.physics(),
-            &self.player,
-            self.board.stage,
-        )
-    }
-
-    pub fn saves(&self) -> impl ExactSizeIterator<Item = SaveInfo> + '_ {
-        self.practice.stack.iter().map(|s| s.info)
-    }
-}
 struct Save {
     info: SaveInfo,
     player: Player,
@@ -50,11 +23,19 @@ struct Save {
 
 #[derive(Default)]
 pub(super) struct Practice {
+    pub(super) repeat: Option<Repeat>,
+    pub(super) noclip_triggers: bool,
     stack: Vec<Save>,
     selected: usize,
 }
 
 impl Practice {
+    pub(super) fn new() -> Self {
+        Self {
+            noclip_triggers: true,
+            ..Default::default()
+        }
+    }
     pub fn counts(&self) -> (u16, u16) {
         if self.stack.is_empty() {
             (0, 0)
@@ -67,7 +48,11 @@ impl Practice {
         self.selected = 0;
     }
 
-    fn push(
+    pub(super) fn saves(&self) -> impl ExactSizeIterator<Item = SaveInfo> + '_ {
+        self.stack.iter().map(|s| s.info)
+    }
+
+    pub(super) fn push(
         &mut self,
         player: Player,
         io: &MapState,
@@ -92,7 +77,7 @@ impl Practice {
         Ok(())
     }
 
-    fn delete(&mut self, args: &str) -> Result<usize> {
+    fn deletion(&self, args: &str) -> Result<usize> {
         ensure!(!self.stack.is_empty(), "no saved locations");
         let slot = if args.is_empty() {
             self.selected + 1
@@ -103,20 +88,24 @@ impl Practice {
             (1..=self.stack.len()).contains(&slot),
             "unknown save number"
         );
+        Ok(slot)
+    }
+
+    pub(super) fn delete(&mut self, slot: usize) -> Result<()> {
+        ensure!(
+            (1..=self.stack.len()).contains(&slot),
+            "unknown save number"
+        );
         self.stack.remove(slot - 1);
         // Keep the selected save if it survived, otherwise select its successor or the new last.
         if slot <= self.selected {
             self.selected -= 1;
         }
         self.selected = self.selected.min(self.stack.len().saturating_sub(1));
-        Ok(slot)
+        Ok(())
     }
 
-    fn transfer(
-        &mut self,
-        delta: i32,
-        number: Option<usize>,
-    ) -> Result<(Player, MapState, SaveInfo)> {
+    fn index(&self, delta: i32, number: Option<usize>) -> Result<usize> {
         ensure!(!self.stack.is_empty(), "no saved locations");
         let index = if let Some(n) = number {
             ensure!((1..=self.stack.len()).contains(&n), "unknown save number");
@@ -124,14 +113,52 @@ impl Practice {
         } else {
             (self.selected as i32 + delta).rem_euclid(self.stack.len() as i32) as usize
         };
+        Ok(index)
+    }
+
+    pub(super) fn select(&mut self, index: usize) -> Result<(Player, MapState, SaveInfo)> {
         let save = self.stack.get(index).context("missing save")?;
         self.selected = index;
         Ok((save.player, save.io.clone(), save.info))
     }
 }
 
-fn stage_pose(s: &Services<'_>, r: &Runner, n: u16) -> Result<Pose> {
-    let course = s.course(r.track)?;
+/// A command can propose at most one transition. No proof buffer, timer,
+/// writable live body or storage handle crosses this boundary.
+pub(super) enum Change {
+    Save(Player),
+    Delete(usize),
+    Clear,
+    Triggers(bool),
+    Noclip(Player),
+    Restore(usize),
+    FromReplay {
+        player: Player,
+        stage: u16,
+        elapsed: u64,
+    },
+    Teleport {
+        player: Player,
+        stage: Option<u16>,
+    },
+    Enter,
+    Reset,
+}
+
+pub(super) struct Facts<'a> {
+    pub map: &'a Map,
+    pub cfg: Physics,
+    pub course: &'a Course,
+    pub spawn_io: &'a MapState,
+    pub player: Player,
+    pub io: &'a MapState,
+    pub stance: Stance,
+    pub replay: Option<&'a GhostBot>,
+    pub stage: u16,
+}
+
+fn stage_pose(s: &Facts<'_>, n: u16) -> Result<Pose> {
+    let course = s.course;
     if n == 1 {
         return Ok(course.spawn);
     }
@@ -145,7 +172,7 @@ fn stage_pose(s: &Services<'_>, r: &Runner, n: u16) -> Result<Pose> {
             ..Pose::default()
         }));
     }
-    let names = if r.track == 0 {
+    let names = if s.course.track == 0 {
         [
             format!("stage{n}"),
             format!("s_{n}"),
@@ -156,10 +183,10 @@ fn stage_pose(s: &Services<'_>, r: &Runner, n: u16) -> Result<Pose> {
     } else {
         [
             format!("b_{n}"),
-            format!("b{}_s{n}", r.track),
-            format!("b{}s{n}", r.track),
-            format!("bonus{}_stage{n}", r.track),
-            format!("b{}_stage{n}", r.track),
+            format!("b{}_s{n}", s.course.track),
+            format!("b{}s{n}", s.course.track),
+            format!("bonus{}_stage{n}", s.course.track),
+            format!("b{}_stage{n}", s.course.track),
         ]
     };
     s.map
@@ -171,33 +198,32 @@ fn stage_pose(s: &Services<'_>, r: &Runner, n: u16) -> Result<Pose> {
         .context("no stage destination")
 }
 
-fn safe(s: &Services<'_>, p: &Player, io: &MapState) -> bool {
+fn safe(s: &Facts<'_>, p: &Player, io: &MapState) -> bool {
     !s.map
         .world(io)
         .trace(
             p.position,
             p.position,
-            s.physics().body.hull(p.ducked),
+            s.cfg.body.hull(p.ducked),
             carve_sim::PLAYER_SOLID,
         )
         .hit()
 }
 
-fn from_replay(s: &Services<'_>, r: &mut Runner) -> Result<()> {
+fn from_replay(s: &Facts<'_>) -> Result<Change> {
     use carve_sim::Vec3;
-    let bot = r
-        .watching
-        .and_then(|slot| r.ghosts[slot].as_ref())
+    let bot = s
+        .replay
         .filter(|bot| bot.playback.is_some())
         .context("Watch a replay first")?;
     let pose = bot.pose;
-    let cfg = s.physics();
+    let cfg = s.cfg;
     let mut player = Player {
         position: pose.position,
         pitch: pose.pitch,
         yaw: pose.yaw,
         ducked: pose.ducked,
-        style: r.player.style,
+        style: s.player.style,
         mode: MoveMode::Walk,
         ..Default::default()
     };
@@ -214,48 +240,26 @@ fn from_replay(s: &Services<'_>, r: &mut Runner) -> Result<()> {
             player.velocity = velocity.clamp(-limit, limit);
         }
     }
-    let io = bot
-        .preview
-        .as_deref()
-        .cloned()
-        .unwrap_or_else(|| s.initial_io());
+    let io = bot.preview.as_deref().unwrap_or(s.spawn_io);
     ensure!(
-        safe(s, &player, &io),
+        safe(s, &player, io),
         "Replay position obstructed. Step one tick and retry"
     );
     player.eye_height = cfg.body.view_limit(
-        &s.map.world(&io),
+        &s.map.world(io),
         player.position,
         player.ducked,
         player.eye_height,
     );
-    let elapsed = Time(bot.elapsed());
-    let stage = r.hud_facts().stage;
-    // back() saves the bookmark, resets input and advances the camera epoch.
-    r.back();
-    r.player = player;
-    r.io = io;
-    r.practice();
-    r.timer.stage = stage;
-    r.timer.restore_practice(Some(elapsed.0));
-    r.relocate(s)?;
-    if r.practice.stack.len() < SAVE_LIMIT {
-        r.practice
-            .push(r.player, &r.io, r.timer.stage, r.practice_elapsed())?;
-        r.tools_changed();
-        let n = r.practice.counts().0;
-        r.notice(format_args!(
-            "Practice from replay • {elapsed} (saved CP #{n}/{SAVE_LIMIT})"
-        ));
-    } else {
-        r.notice(format_args!("Practice from replay • {elapsed} (checkpoints full {SAVE_LIMIT}/{SAVE_LIMIT} — delete one to save)"));
-    }
-    Ok(())
+    Ok(Change::FromReplay {
+        player,
+        stage: s.stage,
+        elapsed: bot.elapsed(),
+    })
 }
 
-pub(super) struct PracticeCommands;
-impl Plugin for PracticeCommands {
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+impl Practice {
+    pub(super) fn command(&self, s: &Facts<'_>, cmd: Command<'_>) -> Result<Change> {
         if cmd.action == Action::Noclip && !cmd.args.is_empty() {
             let mut words = cmd.args.split_ascii_whitespace();
             let first = words.next().unwrap_or_default();
@@ -264,7 +268,7 @@ impl Plugin for PracticeCommands {
                 || first.eq_ignore_ascii_case("tp");
             ensure!(valid, "Usage: !noclip [triggers [on|off]]");
             let next = match words.next() {
-                None => !r.noclip_triggers,
+                None => !self.noclip_triggers,
                 Some(v) if words.next().is_none() => match v.to_ascii_lowercase().as_str() {
                     "on" | "1" | "true" => true,
                     "off" | "0" | "false" => false,
@@ -272,15 +276,7 @@ impl Plugin for PracticeCommands {
                 },
                 _ => bail!("Usage: !noclip [triggers [on|off]]"),
             };
-            r.noclip_triggers = next;
-            if r.player.mode == MoveMode::Noclip {
-                r.io.set_noclip_triggers(true, next);
-            }
-            r.notice(format_args!(
-                "Noclip triggers {}",
-                if next { "on" } else { "off" }
-            ));
-            return Ok(());
+            return Ok(Change::Triggers(next));
         }
         let checkpoint = matches!(
             cmd.action,
@@ -291,43 +287,26 @@ impl Plugin for PracticeCommands {
                 | Action::Previous
                 | Action::Next
         );
-        ensure!(checkpoint || !r.live(), "Leave spectate with !spec or !r");
-        if r.watching() && !checkpoint {
+        if s.stance == Stance::Spectate && !checkpoint {
+            ensure!(s.replay.is_some(), "Leave spectate with !spec or !r");
             ensure!(
-                cmd.action == Action::Practice
-                    && cmd.args.is_empty()
-                    && s.setup().features.practice,
+                cmd.action == Action::Practice && cmd.args.is_empty(),
                 "Leave replay with !spec or !p"
             );
-            return from_replay(s, r);
+            return from_replay(s);
         }
-        r.tools_changed();
         match cmd.action {
             Action::Save => {
-                let mut p = r.player;
-                let mut io = r.io.clone();
+                let mut p = s.player;
                 if p.mode == MoveMode::Noclip {
-                    ensure!(safe(s, &p, &io), "choose a clear save position");
+                    ensure!(safe(s, &p, s.io), "choose a clear save position");
                     p.mode = MoveMode::Walk;
                     p.velocity = carve_sim::Vec3::ZERO;
                 }
-                io.noclip_ignore_triggers = false;
-                let elapsed = r.clock_for_save();
-                r.practice.push(p, &io, r.timer.stage, elapsed)?;
-                let n = r.practice.counts().1;
-                r.notice(format_args!("Saved location {n}"));
+                Ok(Change::Save(p))
             }
-            Action::DeleteSave => {
-                let slot = r.practice.delete(cmd.args)?;
-                let remaining = r.practice.stack.len();
-                r.notice(format_args!(
-                    "Deleted location {slot} ({remaining}/{SAVE_LIMIT})"
-                ));
-            }
-            Action::ClearSaves => {
-                r.practice.clear();
-                r.notice(format_args!("Saved locations cleared"));
-            }
+            Action::DeleteSave => Ok(Change::Delete(self.deletion(cmd.args)?)),
+            Action::ClearSaves => Ok(Change::Clear),
             Action::Teleport | Action::Previous | Action::Next | Action::TeleportTo(_) => {
                 let delta = match cmd.action {
                     Action::Previous => -1,
@@ -341,90 +320,54 @@ impl Plugin for PracticeCommands {
                 } else {
                     Some(cmd.args.parse::<usize>().context("!tele [number]")?)
                 };
-                let (player, io, saved) = r.practice.transfer(delta, n)?;
-                // Invalid selections leave the spectator and their camera alone.
-                r.back();
-                r.player = player;
-                r.io = io;
-                r.inputs.restart();
-                r.view_epoch = r.view_epoch.wrapping_add(1);
-                r.practice();
-                r.timer.stage = saved.stage;
-                r.timer
-                    .restore_practice(saved.clocked.then_some(saved.elapsed_ns));
-                r.relocate(s)?;
-                let (i, len) = r.practice.counts();
-                r.notice(format_args!("Practice • location {i}/{len}"));
+                Ok(Change::Restore(self.index(delta, n)?))
             }
             Action::Noclip => {
-                let active = r.player.mode != MoveMode::Noclip;
+                let mut player = s.player;
+                let active = player.mode != MoveMode::Noclip;
                 if !active {
-                    ensure!(safe(s, &r.player, &r.io), "inside solid geometry");
+                    ensure!(safe(s, &player, s.io), "inside solid geometry");
                 }
-                r.player.mode = if active {
+                player.mode = if active {
                     MoveMode::Noclip
                 } else {
                     MoveMode::Walk
                 };
                 if active {
-                    r.player.velocity = carve_sim::Vec3::ZERO;
-                } else if r.player.velocity.is_finite() {
-                    let limit = carve_sim::Vec3::splat(s.physics().max_velocity);
-                    r.player.velocity = r.player.velocity.clamp(-limit, limit);
+                    player.velocity = carve_sim::Vec3::ZERO;
+                } else if player.velocity.is_finite() {
+                    let limit = carve_sim::Vec3::splat(s.cfg.max_velocity);
+                    player.velocity = player.velocity.clamp(-limit, limit);
                 } else {
-                    r.player.velocity = carve_sim::Vec3::ZERO;
+                    player.velocity = carve_sim::Vec3::ZERO;
                 }
-                r.player.base_velocity = carve_sim::Vec3::ZERO;
-                r.player.base_active = false;
-                r.player.ground = None;
+                player.base_velocity = carve_sim::Vec3::ZERO;
+                player.base_active = false;
+                player.ground = None;
                 if !active {
-                    let cfg = s.physics();
+                    let cfg = s.cfg;
                     let limit = cfg.body.view_limit(
-                        &s.map.world(&r.io),
-                        r.player.position,
-                        r.player.ducked && !r.player.ducking,
-                        r.player.eye_height,
+                        &s.map.world(s.io),
+                        player.position,
+                        player.ducked && !player.ducking,
+                        player.eye_height,
                     );
-                    r.player.eye_height = if r.player.ducking {
-                        r.player.eye_height.min(limit)
+                    player.eye_height = if player.ducking {
+                        player.eye_height.min(limit)
                     } else {
                         limit
                     };
                 }
-                r.io.set_noclip_triggers(active, r.noclip_triggers);
-                r.inputs.restart();
-                r.practice();
-                r.relocate(s)?;
-                if active && !r.noclip_triggers {
-                    r.notice(format_args!("Noclip on (triggers off) • practice"));
-                } else {
-                    r.notice(format_args!(
-                        "Noclip {} • practice",
-                        if active { "on" } else { "off" }
-                    ));
-                }
+                Ok(Change::Noclip(player))
             }
-            Action::Practice => {
-                if r.stance() == Stance::Practice {
-                    r.restart(s, r.track)?;
-                    r.notice(format_args!("Practice off • run reset"));
-                } else {
-                    let elapsed = r.clock_for_save();
-                    let stats = r.timer.main.stats;
-                    r.practice();
-                    r.relocate(s)?;
-                    if r.timer.in_start && r.player.mode != MoveMode::Noclip {
-                        r.timer.restore_practice(Some(0));
-                    } else {
-                        r.timer.restore_practice(elapsed);
-                        r.timer.main.stats = stats;
-                    }
-                    r.notice(format_args!("Practice on"));
-                }
-            }
+            Action::Practice => Ok(if s.stance == Stance::Practice {
+                Change::Reset
+            } else {
+                Change::Enter
+            }),
             Action::End => {
                 let end = s
-                    .course(r.track)?
+                    .course
                     .zones
                     .iter()
                     .find(|z| z.kind == carve_db::ZoneKind::Finish)
@@ -433,45 +376,32 @@ impl Plugin for PracticeCommands {
                     position: end.bounds.center(),
                     ..Pose::default()
                 };
-                transfer(s, r, pose, "finish")?;
+                transfer(s, pose, None)
             }
             _ => bail!("unknown practice command"),
         }
-        Ok(())
     }
 }
 
-pub(super) fn stage(s: &Services<'_>, r: &mut Runner, stage: u16, branch: u16) -> Result<()> {
+pub(super) fn stage(s: &Facts<'_>, stage: u16, branch: u16) -> Result<Change> {
     ensure!(
-        s.setup().features.practice,
-        "No timed stage or practice disabled"
+        s.stance != Stance::Spectate,
+        "Leave spectate with !spec or !r"
     );
-    ensure!(!r.live(), "Leave spectate with !spec or !r");
-    ensure!(!r.watching(), "Leave replay with !spec or !p");
-    let course = s.course(r.track)?;
+    let course = s.course;
     let pose = if branch != 0 || (course.stages > 0 && stage <= course.stages + 1) {
         course.stage_spawn(stage, branch)?
     } else {
-        stage_pose(s, r, stage)?
+        stage_pose(s, stage)?
     };
-    transfer(s, r, pose, "stage")?;
-    r.timer.stage = stage;
-    Ok(())
+    transfer(s, pose, Some(stage))
 }
 
-fn transfer(s: &Services<'_>, r: &mut Runner, pose: Pose, label: &str) -> Result<()> {
-    let io = s.initial_io();
+fn transfer(s: &Facts<'_>, pose: Pose, stage: Option<u16>) -> Result<Change> {
     let mut player = pose.spawn();
-    player.style = r.player.style;
-    ensure!(safe(s, &player, &io), "Destination obstructed");
-    r.player = player;
-    r.io = io;
-    r.inputs.restart();
-    r.view_epoch = r.view_epoch.wrapping_add(1);
-    r.practice();
-    r.relocate(s)?;
-    r.notice(format_args!("Practice • {label} teleport"));
-    Ok(())
+    player.style = s.player.style;
+    ensure!(safe(s, &player, s.spawn_io), "Destination obstructed");
+    Ok(Change::Teleport { player, stage })
 }
 
 /// A shorthand stage selection keeps its first legitimate ranked attempt.
@@ -486,48 +416,21 @@ impl Repeat {
         Self { drill, held: 0 }
     }
 }
-pub(super) fn repeat(s: &mut Services<'_>, r: &mut Runner, args: &str, drill: bool) -> Result<()> {
-    let (stage, branch) = courses::gate_id(args)?;
-    ensure!(stage > 0, "Stage numbers start at 1");
-    let previous = r.board;
-    r.start(s, r.track, stage, branch)?;
-    r.repeat = Some(Repeat::fresh(drill));
-    if previous != r.board {
-        r.ranks(s)?;
-    }
-    r.notice(format_args!(
-        "Stage {stage}  •  {}  •  !m to exit",
-        if drill {
-            "practice repeat"
-        } else {
-            "timed, then practice repeats"
+
+impl Practice {
+    pub(super) fn retry_due(&mut self, phase: Phase, spectating: bool, cfg: Physics) -> bool {
+        let Some(repeat) = &mut self.repeat else {
+            return false;
+        };
+        if spectating || phase == Phase::Practice {
+            self.repeat = None;
+            return false;
         }
-    ));
-    Ok(())
-}
-pub(super) fn retry(s: &Services<'_>, r: &mut Runner) -> Result<bool> {
-    let Some(mut repeat) = r.repeat else {
-        return Ok(false);
-    };
-    if r.watching() || r.phase() == Phase::Practice {
-        r.repeat = None;
-        return Ok(false);
-    }
-    if matches!(r.phase(), Phase::Finished | Phase::Invalid) {
-        repeat.held += 1;
-        if repeat.held >= s.physics().rate.ticks(1.5) {
-            let stage = r.board.stage;
-            r.restart(s, r.track)?;
-            r.repeat = Some(Repeat {
-                drill: true,
-                held: 0,
-            });
-            r.notice(format_args!("Practice  •  Stage {stage}  •  !m to exit"));
-            return Ok(true);
+        if matches!(phase, Phase::Finished | Phase::Invalid) {
+            repeat.held = repeat.held.saturating_add(1);
+            return repeat.held >= cfg.rate.ticks(1.5);
         }
-    } else {
         repeat.held = 0;
+        false
     }
-    r.repeat = Some(repeat);
-    Ok(false)
 }

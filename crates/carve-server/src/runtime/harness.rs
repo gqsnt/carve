@@ -250,6 +250,9 @@ impl RuntimeHarness {
     pub fn released_tick(&mut self, i: usize, now: Instant, due: Instant) -> Duration {
         self.0.worlds[i].game.released_tick(&self.0.net, now, due)
     }
+    pub fn panic_on_admission(&mut self, destination: usize) {
+        self.0.worlds[destination].panic_on_join = true;
+    }
     /// Inject at the actual admission boundary after transfer validation.
     pub fn assert_isolated_join_panic(
         &mut self,

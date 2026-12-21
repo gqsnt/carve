@@ -16,8 +16,11 @@ mod extensions;
 pub mod ghost;
 pub mod mapvote;
 mod modes;
+mod observer;
 pub use detect::{Monitor, SignalCounts, observe};
+pub use observer::{Effects, Hook, ObserverFacts, ObserverFailures, Plugin};
 mod pages;
+mod playback;
 mod practice;
 mod setup;
 pub use setup::{Announcement, Extensions, Features, NETWORK_STYLES, Setup, Topic};
@@ -25,6 +28,7 @@ mod records;
 mod replays;
 pub use replays::{COMPARISONS, ReplayLoad, ReplayTarget};
 mod timer;
+mod transition;
 pub mod trial;
 pub use timer::Observation;
 mod writer;
@@ -139,6 +143,7 @@ impl Event {
             } => AudioCue::Zone(kind, number, entered),
             Event::Start => AudioCue::Start,
             Event::Split(_) => match runner
+                .core
                 .timer
                 .comparison
                 .and_then(|c| c.personal)
@@ -148,7 +153,7 @@ impl Event {
                 Some(v) if v > 0 => AudioCue::SplitSlower,
                 _ => AudioCue::Split,
             },
-            Event::Complete(run, _) | Event::Unranked(run) if run.board != runner.board => {
+            Event::Complete(run, _) | Event::Unranked(run) if run.board != runner.core.board => {
                 return None;
             }
             Event::Unranked(_) => AudioCue::Finish,
@@ -160,44 +165,19 @@ impl Event {
 }
 
 #[derive(Default)]
-pub struct Events {
+struct Events {
     eligible: u64,
-    clock: u64,
+    tape: Option<facts::FinishTape>,
     writer: Option<writer::Writer>,
-    pending: ArrayVec<Event, 97>,
-    worlds: ArrayVec<WorldRecord, 64>,
+    pending: ArrayVec<Event, { trial::MAX_CROSSINGS * 3 + 1 }>,
+    worlds: ArrayVec<WorldRecord, { trial::MAX_TICK_FINISHES }>,
 }
 
 impl Events {
     pub fn emit(&mut self, event: Event) -> Result<()> {
         self.pending
             .try_push(event)
-            .map_err(|_| anyhow::anyhow!("too many simultaneous plugin events"))
-    }
-}
-
-pub trait Plugin: Send {
-    fn on_audio(&mut self, _: &Runner, _: AudioCue) {}
-    fn commands(&self) -> &'static [&'static str] {
-        &[]
-    }
-    fn on_join(&mut self, _: &mut Services<'_>, _: &mut Runner) {}
-    fn on_leave(&mut self, _: &mut Services<'_>, _: &Runner) {}
-    fn on_tick(&mut self, _: &mut Services<'_>, _: u32) {}
-    fn on_command(&mut self, _: &mut Services<'_>, _: &mut Runner, _: Command<'_>) -> Result<()> {
-        Ok(())
-    }
-    fn on_move(
-        &mut self,
-        _: &mut Services<'_>,
-        _: &mut Runner,
-        _: &Movement,
-        _: &mut Events,
-    ) -> Result<()> {
-        Ok(())
-    }
-    fn on_event(&mut self, _: &mut Services<'_>, _: &mut Runner, _: Event) -> Result<()> {
-        Ok(())
+            .map_err(|_| anyhow::anyhow!("too many simultaneous trial events"))
     }
 }
 
@@ -211,11 +191,10 @@ pub enum Control {
 
 struct Shared {
     competition: Competition,
+    network: Option<NetworkCompetition>,
     content: carve_db::ContentIdentity,
     prepared: Arc<std::sync::atomic::AtomicU64>,
-    seeks: u64,
     playback_map: Option<replays::SharedMap>,
-    replays: replays::Pool,
     name: String,
     setup: Setup,
     announcement: Option<Announcement>,
@@ -223,6 +202,7 @@ struct Shared {
     scratch: bool,
     starts_closed: bool,
     db: Box<dyn Store>,
+    world_lines: records::WorldLines,
     courses: Arc<Courses>,
     saved_digest: carve_sim::Hash,
     courses_compiled: u64,
@@ -235,7 +215,19 @@ struct Shared {
     epoch: u32,
 }
 
-pub struct Services<'a> {
+impl Shared {
+    fn catalog(&mut self) -> mapvote::Catalog<'_> {
+        mapvote::Catalog {
+            setup: &self.setup,
+            name: &self.name,
+            courses: &self.courses,
+            physics: self.cfg,
+            announcement: &mut self.announcement,
+        }
+    }
+}
+
+struct Services<'a> {
     pub map: &'a Map,
     shared: &'a mut Shared,
 }
@@ -315,13 +307,13 @@ impl Services<'_> {
     }
 }
 
-/// A standard plugin can maintain state keyed by the player ID. The host
-/// delivers movement before derived events and resolves commands at registration.
+/// Only the host holds storage, the timer and the record dispatch queue.
 pub struct Host {
-    handlers: [Option<usize>; Handler::Presentation as usize + 1],
     ballot: mapvote::Ballot,
     shared: Shared,
-    plugins: Vec<Box<dyn Plugin>>,
+    timing: Option<timer::Timing>,
+    observers: observer::Observers,
+    playback: replays::Resources,
     events: Events,
 }
 
@@ -369,49 +361,34 @@ impl Write for PluginNotice {
     }
 }
 
+/// Authoritative per-slot body, map I/O and its competitive state. Only the
+/// host steps the body. Features receive independent borrows of their facets.
 pub struct Runner {
     pub id: PlayerId,
     pub name: String,
     pub player: Player,
-    selection: Option<carve_sim::Equip>,
     pub io: MapState,
-    pub notice: PluginNotice,
-    previous_notices: VecDeque<PluginNotice>,
-    pub history_evicted: u64,
-    undelivered: usize,
-    pub notice_overflow: u64,
-    editor: bool,
-    administrator: bool,
-    pub hidden: bool,
-    pub noclip_triggers: bool,
-    pub timer_tone: Option<(u64, TimerEdge)>,
+    /// Explicit view resets invalidate stale look deltas.
+    pub view_epoch: u32,
+    core: Competitive,
+    standing: Standings,
+    grants: Authority,
+    practice: practice::Practice,
+    replays: ReplayBank,
+    feedback: Feedback,
+}
+
+struct Competitive {
+    selection: Option<carve_sim::Equip>,
+    timer_tone: Option<(u64, TimerEdge)>,
     monitor: Monitor,
     previous: [f32; 2],
     air_tick: Option<detect::AirTick>,
-    #[cfg(feature = "experimental-extensions")]
-    ext: Option<Box<extensions::Runtime>>,
-    lines: records::Lines,
-    card: CourseSummary,
-    launch_rank: Option<(u32, u32)>,
-    results: completion::Results,
-    /// Changed by explicit view/position resets. Clients discard stale look deltas.
-    pub view_epoch: u32,
-    /// The first two physical poses keep their CRV20 indices. A replay
-    /// temporarily borrows one and parks its comparison in displaced.
-    pub ghosts: [Option<GhostBot>; COMPARISONS],
-    displaced: Option<GhostBot>,
-    personal: replays::Personal,
-    tools_epoch: u32,
-    watching: Option<usize>,
-    stance: Stance,
+    spectating: bool,
     attempt: u64,
     pending_finish: Option<u64>,
-    pending_replay: Option<Box<replays::Pending>>,
-    replay_bookmark: Option<replays::ReplayBookmark>,
     timer: trial::TrialState,
     inputs: cin::Stream,
-    practice: practice::Practice,
-    repeat: Option<practice::Repeat>,
     clock: u64,
     track: u16,
     branch: u16,
@@ -420,54 +397,45 @@ pub struct Runner {
     competition: Competition,
     pinned: bool,
     board: Board,
-    pub wr_ns: Option<u64>,
-    pub pr_ns: Option<u64>,
 }
 
-impl Runner {
-    fn emit_tone(&mut self, clock: u64, cue: AudioCue, plugins: &mut [Box<dyn Plugin>]) {
-        if let Some(tone) = cue.timer() {
-            self.timer_tone = Some((clock, tone));
-            if self.phase() == Phase::Finished {
-                self.card.finish = Some(tone);
-            }
-            for plugin in plugins {
-                plugin.on_audio(self, cue);
-            }
-        }
-    }
-    pub fn set_authority(&mut self, grants: carve_db::admin::Grants) {
-        self.editor = grants.edit;
-        self.administrator = grants.admin;
-    }
-    pub fn signals(&self) -> Option<SignalCounts> {
-        self.competition.ranked().then_some(self.monitor.counts)
-    }
-    pub fn stage(&self) -> u16 {
-        self.timer.stage
-    }
-    pub fn active_course(&self) -> Option<&Course> {
-        self.active.track(self.track)
-    }
-    pub fn active_layout(&self) -> carve_sim::Hash {
-        self.active.layout_digest()
-    }
-    pub fn track(&self) -> u16 {
-        self.track
-    }
-    pub fn capture_bytes(&self) -> usize {
-        self.inputs.len() + self.timer.recording_bytes()
-    }
+struct Standings {
+    lines: records::Lines,
+    card: CourseSummary,
+    launch_rank: Option<(u32, u32)>,
+    results: completion::Results,
+    pr_ns: Option<u64>,
+}
 
-    pub fn split_count(&self) -> u16 {
-        self.timer.main.splits.len() as u16
-    }
-    pub fn clock(&self) -> u64 {
-        self.clock
-    }
-    pub fn board(&self) -> Board {
-        self.board
-    }
+struct Feedback {
+    notice: PluginNotice,
+    previous_notices: VecDeque<PluginNotice>,
+    history_evicted: u64,
+    undelivered: usize,
+    notice_overflow: u64,
+    hidden: bool,
+    #[cfg(feature = "experimental-extensions")]
+    ext: Option<Box<extensions::Runtime>>,
+}
+
+struct Authority {
+    administrator: bool,
+    editor: bool,
+}
+
+#[derive(Default)]
+struct ReplayBank {
+    // A replay borrows one physical CRV20 slot and parks its comparison in displaced.
+    ghosts: [Option<GhostBot>; COMPARISONS],
+    displaced: Option<GhostBot>,
+    personal: replays::Personal,
+    tools_epoch: u32,
+    watching: Option<usize>,
+    pending_replay: Option<Box<replays::Pending>>,
+    replay_bookmark: Option<replays::ReplayBookmark>,
+}
+
+impl Feedback {
     /// Deliver only fresh lines. Local consumers can still read the bounded
     /// history after the transport has drained its share.
     pub fn drain_notices(&mut self, mut deliver: impl FnMut(&PluginNotice)) {
@@ -532,53 +500,175 @@ impl Runner {
             .get(prior.len().saturating_sub(pending))
             .or(Some(&self.notice))
     }
+}
+
+impl Runner {
+    fn member(&mut self) -> mapvote::Member<'_> {
+        mapvote::Member {
+            id: self.id,
+            name: &self.name,
+            track: self.track(),
+            feedback: &mut self.feedback,
+            nomination_changed: false,
+        }
+    }
+
+    fn emit_tone(&mut self, clock: u64, cue: AudioCue) {
+        if let Some(tone) = cue.timer() {
+            self.core.timer_tone = Some((clock, tone));
+            if self.phase() == Phase::Finished {
+                self.standing.card.finish = Some(tone);
+            }
+        }
+    }
+    pub fn set_authority(&mut self, grants: carve_db::admin::Grants) {
+        self.grants.editor = grants.edit;
+        self.grants.administrator = grants.admin;
+    }
+    pub fn signals(&self) -> Option<SignalCounts> {
+        self.core
+            .competition
+            .ranked()
+            .then_some(self.core.monitor.counts)
+    }
+    pub fn stage(&self) -> u16 {
+        self.core.timer.stage
+    }
+    pub fn active_course(&self) -> Option<&Course> {
+        self.core.active.track(self.core.track)
+    }
+    pub fn active_layout(&self) -> carve_sim::Hash {
+        self.core.active.layout_digest()
+    }
+    pub fn track(&self) -> u16 {
+        self.core.track
+    }
+    pub fn capture_bytes(&self) -> usize {
+        self.core.inputs.len() + self.core.timer.recording_bytes()
+    }
+
+    pub fn split_count(&self) -> u16 {
+        self.core.timer.main.splits.len() as u16
+    }
+    pub fn clock(&self) -> u64 {
+        self.core.clock
+    }
+    pub fn board(&self) -> Board {
+        self.core.board
+    }
+    pub fn drain_notices(&mut self, deliver: impl FnMut(&PluginNotice)) {
+        self.feedback.drain_notices(deliver)
+    }
+    pub fn notice(&mut self, message: fmt::Arguments<'_>) {
+        self.feedback.notice(message)
+    }
+    pub fn notify(&mut self, tone: Tone, message: fmt::Arguments<'_>) {
+        self.feedback.notify(tone, message)
+    }
+    pub fn tagged(&mut self, span: SourceTag, message: fmt::Arguments<'_>) {
+        self.feedback.tagged(span, message)
+    }
+    pub fn post(&mut self, tone: Tone, span: SourceTag, message: fmt::Arguments<'_>) {
+        self.feedback.post(tone, span, message)
+    }
+    pub fn notices(&self) -> impl DoubleEndedIterator<Item = &PluginNotice> {
+        self.feedback.notices()
+    }
+    pub fn notice_after(&self, seen: Option<u32>) -> Option<&PluginNotice> {
+        self.feedback.notice_after(seen)
+    }
+    #[cfg(feature = "test-support")]
+    pub fn seed_notice_serial(&mut self, serial: u32) {
+        self.feedback.notice.serial = serial;
+    }
+    pub fn latest_notice(&self) -> &PluginNotice {
+        &self.feedback.notice
+    }
+    pub fn notice_overflow(&self) -> u64 {
+        self.feedback.notice_overflow
+    }
+    pub fn history_evicted(&self) -> u64 {
+        self.feedback.history_evicted
+    }
+    pub fn timer_tone(&self) -> Option<(u64, TimerEdge)> {
+        self.core.timer_tone
+    }
+    pub fn hidden(&self) -> bool {
+        self.feedback.hidden
+    }
+    pub fn pr_ns(&self) -> Option<u64> {
+        self.standing.pr_ns
+    }
+    pub fn ghosts(&self) -> &[Option<GhostBot>; COMPARISONS] {
+        &self.replays.ghosts
+    }
+    pub fn noclip_triggers(&self) -> bool {
+        self.practice.noclip_triggers
+    }
 
     pub fn phase(&self) -> Phase {
-        self.timer.main.phase
+        self.core.timer.main.phase
     }
+    /// Practice is a trial phase. Spectating only parks the current body,
+    /// so returning from a camera cannot invent a different play mode.
     pub fn stance(&self) -> Stance {
-        self.stance
+        if self.watching() {
+            Stance::Spectate
+        } else if self.phase() == Phase::Practice {
+            Stance::Practice
+        } else {
+            Stance::Run
+        }
     }
     pub fn attempt(&self) -> u64 {
-        self.attempt
+        self.core.attempt
     }
 
     fn change_attempt(&mut self) {
-        self.attempt = self.attempt.wrapping_add(1);
+        self.core.attempt = self.core.attempt.wrapping_add(1);
         // Follow jobs only add a ghost. A pending view change
         // belongs to the attempt that requested it.
-        if self.pending_replay.as_ref().is_some_and(|p| p.watching) {
-            self.pending_replay = None;
+        if self
+            .replays
+            .pending_replay
+            .as_ref()
+            .is_some_and(|p| p.watching)
+        {
+            self.replays.pending_replay = None;
         }
     }
 
     fn practice(&mut self) {
         self.change_attempt();
-        self.stance = Stance::Practice;
-        self.inputs.clear();
+        self.core.spectating = false;
+        self.core.inputs.clear();
         self.clear_result();
-        self.timer_tone = None;
-        self.timer.practice();
+        self.core.timer_tone = None;
+        self.core.timer.practice();
     }
     pub fn air_tick(&self) -> Option<detect::AirTick> {
-        self.air_tick
+        self.core.air_tick
     }
 
     pub fn watching(&self) -> bool {
-        self.stance == Stance::Spectate
+        self.core.spectating
     }
     pub fn live(&self) -> bool {
-        self.watching() && self.watching.is_none()
+        self.watching() && self.replays.watching.is_none()
     }
     pub fn watch_live(&mut self) {
+        self.replays.leave_replay(self.core.board);
+        self.park();
+    }
+
+    fn park(&mut self) {
         self.change_attempt();
-        self.stance = Stance::Spectate;
+        self.core.spectating = true;
         self.clear_result();
-        self.inputs.clear();
-        self.leave_replay();
-        self.pending_replay = None;
-        self.repeat = None;
-        self.timer.park(&self.player);
+        self.core.inputs.clear();
+        self.replays.pending_replay = None;
+        self.practice.repeat = None;
+        self.core.timer.park(&self.player);
         self.view_epoch = self.view_epoch.wrapping_add(1);
     }
 
@@ -589,21 +679,18 @@ impl Runner {
             return;
         }
         self.change_attempt();
-        self.leave_replay();
-        self.stance = if self.phase() == Phase::Practice {
-            Stance::Practice
-        } else {
-            Stance::Run
-        };
-        self.inputs.restart();
+        self.replays.leave_replay(self.core.board);
+        self.core.spectating = false;
+        self.core.inputs.restart();
         self.view_epoch = self.view_epoch.wrapping_add(1);
     }
 
     /// First-person playback supplies an isolated display checkpoint,
     /// leaving all live collisions and delayed actions untouched.
     pub fn view_io(&self) -> &MapState {
-        self.watching
-            .and_then(|i| self.ghosts.get(i)?.as_ref()?.preview.as_deref())
+        self.replays
+            .watching
+            .and_then(|i| self.replays.ghosts.get(i)?.as_ref()?.preview.as_deref())
             .unwrap_or(&self.io)
     }
 
@@ -615,19 +702,20 @@ impl Runner {
 
     pub fn hud_facts(&self) -> HudFacts {
         let bot = self
+            .replays
             .watching
-            .and_then(|slot| self.ghosts.get(slot)?.as_ref());
-        let t = &self.timer;
+            .and_then(|slot| self.replays.ghosts.get(slot)?.as_ref());
+        let t = &self.core.timer;
         let completed = bot.map(GhostBot::progress);
         let progress = completed.and_then(|rows| rows.last());
         let (selection, saved) = self.practice.counts();
         HudFacts {
             phase: t.main.phase,
-            track: self.track,
+            track: self.core.track,
             stage: bot.map_or(t.stage, |b| {
                 progress.map_or(b.record.run.board.stage.max(1), |p| p.0)
             }),
-            single_stage: self.board.stage > 0,
+            single_stage: self.core.board.stage > 0,
             stages: t.stages,
             checkpoints: t.checkpoints,
             checkpoint: completed
@@ -643,12 +731,12 @@ impl Runner {
             sync: bot.map_or_else(|| t.main.stats.sync(), |b| b.record.run.sync),
             saved,
             selection,
-            wr_ns: self.wr_ns,
-            pr_ns: self.pr_ns,
-            hidden: self.hidden,
-            noclip_ignore_triggers: !self.noclip_triggers,
+            wr_ns: self.wr_ns(),
+            pr_ns: self.standing.pr_ns,
+            hidden: self.feedback.hidden,
+            noclip_ignore_triggers: !self.practice.noclip_triggers,
             comparison: progress
-                .map(|p| records::compare(p.1, &self.lines))
+                .map(|p| records::compare(p.1, &self.standing.lines))
                 .or(t.comparison),
             watching: bot.map(|b| GhostStatus {
                 world: b.world,
@@ -661,14 +749,15 @@ impl Runner {
     }
 
     fn restart(&mut self, services: &Services<'_>, track: u16) -> Result<()> {
-        let track =
-            if self.layout != services.shared.epoch && services.courses().track(track).is_none() {
-                0
-            } else {
-                track
-            };
-        let stage = if self.track == track && self.layout == services.shared.epoch {
-            self.board.stage
+        let track = if self.core.layout != services.shared.epoch
+            && services.courses().track(track).is_none()
+        {
+            0
+        } else {
+            track
+        };
+        let stage = if self.core.track == track && self.core.layout == services.shared.epoch {
+            self.core.board.stage
         } else {
             0
         };
@@ -676,7 +765,7 @@ impl Runner {
             services,
             track,
             stage,
-            if stage == 0 { 0 } else { self.branch },
+            if stage == 0 { 0 } else { self.core.branch },
         )
     }
 
@@ -708,14 +797,15 @@ impl Runner {
                 "Stage spawn obstructed"
             );
         }
-        self.stance = Stance::Run;
-        self.change_attempt();
-        self.pending_replay = None;
-        self.timer
+        self.core
+            .timer
             .reset(course, services.physics(), &player, stage)?;
-        self.selection = None;
-        self.inputs.restart();
-        self.repeat = None;
+        self.core.spectating = false;
+        self.change_attempt();
+        self.replays.pending_replay = None;
+        self.core.selection = None;
+        self.core.inputs.restart();
+        self.practice.repeat = None;
         self.player = player;
         self.io = io;
         self.view_epoch = self.view_epoch.wrapping_add(1);
@@ -728,40 +818,39 @@ impl Runner {
             track,
             stage,
         };
-        if self.watching.is_some() {
-            self.leave_replay();
+        if self.replays.watching.is_some() {
+            self.replays.leave_replay(self.core.board);
         }
-        if self.board != board || self.layout != services.shared.epoch {
-            self.replay_bookmark = None;
-            self.clear_comparisons();
-            self.pending_replay = None;
-            self.wr_ns = None;
-            self.pr_ns = None;
-            self.lines = Default::default();
+        if self.core.board != board || self.core.layout != services.shared.epoch {
+            self.replays.replay_bookmark = None;
+            self.replays.clear_comparisons();
+            self.replays.pending_replay = None;
+            self.standing.pr_ns = None;
+            self.standing.lines = Default::default();
             self.practice.clear();
         }
-        self.active = services.shared.courses.clone();
-        self.competition = services.shared.competition.clone();
-        self.pinned = false;
-        self.layout = services.shared.epoch;
-        self.board = board;
-        self.track = track;
-        self.branch = branch;
-        self.timer_tone = None;
+        self.core.active = services.shared.courses.clone();
+        self.core.competition = services.shared.competition.clone();
+        self.core.pinned = false;
+        self.core.layout = services.shared.epoch;
+        self.core.board = board;
+        self.core.track = track;
+        self.core.branch = branch;
+        self.core.timer_tone = None;
         self.clear_result();
-        self.launch_rank = None;
-        self.card.finish = None;
-        self.card.rank_gain = None;
-        self.card.prespeed_limit = course.start_limit(stage, branch);
-        if self.card.stage != self.card_stage() {
+        self.standing.launch_rank = None;
+        self.standing.card.finish = None;
+        self.standing.card.rank_gain = None;
+        self.standing.card.prespeed_limit = course.start_limit(stage, branch);
+        if self.standing.card.stage != self.card_stage() {
             self.stage_ranks(services)?;
         }
         #[cfg(feature = "experimental-extensions")]
-        self.reset_observers();
-        self.previous = [0.; 2];
-        self.monitor.reset();
-        for bot in self.ghosts.iter_mut().flatten() {
-            bot.started = self.clock;
+        self.feedback.reset_observers();
+        self.core.previous = [0.; 2];
+        self.core.monitor.reset();
+        for bot in self.replays.ghosts.iter_mut().flatten() {
+            bot.started = self.core.clock;
         }
         Ok(())
     }
@@ -790,28 +879,11 @@ impl Host {
     pub fn configured(
         map: &Map,
         cfg: Physics,
-        db: Box<dyn Store>,
-        name: &str,
-        directory: u32,
-        supplement: u32,
-        setup: Setup,
-    ) -> Result<Self> {
-        Self::configured_in(map, cfg, db, name, directory, supplement, setup, None)
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The map identity and network policy are independent loader inputs"
-    )]
-    pub fn configured_in(
-        map: &Map,
-        cfg: Physics,
         mut db: Box<dyn Store>,
         name: &str,
         directory: u32,
         supplement: u32,
         setup: Setup,
-        network: Option<NetworkCompetition>,
     ) -> Result<Self> {
         setup.extensions.validate()?;
         pages::warmup();
@@ -836,20 +908,19 @@ impl Host {
                 vec![],
             )?
         };
-        let mode = setup.mode;
         let mut host = Self {
-            handlers: Default::default(),
+            timing: features.zones.then(timer::Timing::default),
             ballot: mapvote::Ballot::new(Control::Vote),
             shared: Shared {
                 competition: Competition::Practice,
+                network: None,
                 content: map.collision.content,
                 prepared: Default::default(),
-                seeks: 0,
                 playback_map: None,
-                replays: Default::default(),
                 scratch: db.scratch(),
                 starts_closed: false,
                 db,
+                world_lines: Default::default(),
                 courses: Arc::new(courses),
                 saved_digest,
                 courses_compiled: 0,
@@ -864,33 +935,11 @@ impl Host {
                 setup,
                 announcement: None,
             },
-            plugins: vec![],
+            observers: Default::default(),
+            playback: Default::default(),
             events: Events::default(),
         };
-        if let Some(policy) = network {
-            host.network(policy)?;
-        } else {
-            host.shared.certify(None);
-        }
-        host.install(Handler::Maps, mapvote::Maps);
-        host.install(Handler::Navigation, modes::Navigation);
-        #[cfg(feature = "experimental-extensions")]
-        if !host.setup().extensions.runner.is_empty() {
-            host.install(Handler::Presentation, extensions::Presentation);
-        }
-        if mode == Mode::Surf {
-            host.install(Handler::Surf, modes::Surf);
-        }
-        if features.zones {
-            host.install(Handler::Timing, timer::Timing::default());
-            host.install(Handler::Records, records::PersonalBests);
-        }
-        if features.replays {
-            host.install(Handler::Replays, replays::Replays);
-        }
-        if features.practice {
-            host.install(Handler::Practice, practice::PracticeCommands);
-        }
+        host.shared.certify_local();
         Ok(host)
     }
     /// Count before sealing or enqueueing, independent of successful writes.
@@ -927,31 +976,39 @@ impl Host {
     pub fn ballot(&mut self) -> &mut mapvote::Ballot {
         &mut self.ballot
     }
+    pub fn nomination_epoch(&self) -> u32 {
+        self.ballot.nomination_epoch()
+    }
+    pub fn ballot_revision(&self, viewer: PlayerId) -> mapvote::VoteRevision {
+        self.ballot.revision(viewer)
+    }
+    pub fn nomination(&self, player: PlayerId) -> Option<&str> {
+        self.setup()
+            .rotation
+            .get(self.ballot.nomination(player)?)
+            .map(String::as_str)
+    }
     pub fn vote_prompt(&self, viewer: PlayerId) -> Option<mapvote::VotePrompt<'_>> {
         self.ballot.prompt(viewer)
     }
     pub fn start_extend_vote(
         &mut self,
-        map: &Map,
+        _map: &Map,
         available: &[usize],
         reset_mins: u16,
         remaining_secs: u64,
     ) -> bool {
-        let mut services = Services {
-            map,
-            shared: &mut self.shared,
-        };
-        self.ballot
-            .start_extend_vote(&mut services, available, reset_mins, remaining_secs)
+        self.ballot.start_extend_vote(
+            &mut self.shared.catalog(),
+            available,
+            reset_mins,
+            remaining_secs,
+        )
     }
     /// The runtime supplies the same monotonic clock as the channel lease.
-    pub fn advance_ballot(&mut self, map: &Map, now: std::time::Instant) {
+    pub fn advance_ballot(&mut self, _map: &Map, now: std::time::Instant) {
         if self.shared.setup.features.mapvote {
-            let mut services = Services {
-                map,
-                shared: &mut self.shared,
-            };
-            self.ballot.advance(&mut services, now);
+            self.ballot.advance(&mut self.shared.catalog(), now);
         }
     }
     pub fn take_extension(&mut self) -> Option<std::time::Duration> {
@@ -976,36 +1033,6 @@ impl Host {
         let map = self.requested_change()?.to_owned();
         self.ballot.take();
         Some(map)
-    }
-    fn install(&mut self, handler: Handler, plugin: impl Plugin + 'static) {
-        let slot = &mut self.handlers[handler as usize];
-        debug_assert!(slot.is_none());
-        *slot = Some(self.plugins.len());
-        self.plugins.push(Box::new(plugin));
-    }
-
-    pub fn register(&mut self, plugin: impl Plugin + 'static) -> Result<()> {
-        for (i, &name) in plugin.commands().iter().enumerate() {
-            ensure!(
-                !name.is_empty()
-                    && name.len() <= 20
-                    && name
-                        .bytes()
-                        .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || v == b'_'),
-                "invalid command name"
-            );
-            ensure!(
-                !CommandTable::reserved(name)
-                    && !plugin.commands()[..i].contains(&name)
-                    && self
-                        .plugins
-                        .iter()
-                        .all(|entry| !entry.commands().contains(&name)),
-                "duplicate command {name}"
-            );
-        }
-        self.plugins.push(Box::new(plugin));
-        Ok(())
     }
     pub fn courses(&self) -> &Courses {
         &self.shared.courses
@@ -1057,89 +1084,89 @@ impl Host {
         let mut runner = Runner {
             id,
             name: name.into(),
-            editor,
-            administrator: editor,
-            hidden: false,
-            noclip_triggers: true,
-            #[cfg(feature = "experimental-extensions")]
-            ext: Default::default(),
-            monitor: Monitor::default(),
-            previous: [0.; 2],
-            air_tick: None,
-            lines: Default::default(),
-            card: CourseSummary {
-                map: ArrayString::from(services.name()).unwrap_or_default(),
-                interval_ns: services.physics().rate.interval().as_nanos() as u32,
-                max_velocity: services.physics().max_velocity,
+            player: Player::default(),
+            io: MapState::default(),
+            view_epoch: 0,
+            core: Competitive {
+                selection: None,
+                timer_tone: None,
+                monitor: Monitor::default(),
+                previous: [0.; 2],
+                air_tick: None,
+                spectating: false,
+                attempt: 0,
+                pending_finish: None,
+                timer: trial::TrialState::new(
+                    services.physics(),
+                    services.setup().features.zones && services.setup().features.replays,
+                ),
+                inputs: cin::Stream::new(services.physics()),
+                clock: 0,
+                track: 0,
+                branch: 0,
+                layout: 0,
+                active: services.shared.courses.clone(),
+                competition: services.shared.competition.clone(),
+                pinned: false,
+                board: Board {
+                    map: services.map_id(),
+                    sim_version: services.physics().sim_version(),
+                    style: Default::default(),
+                    content: map.collision.content,
+                    rules: [0; 32],
+                    stage: 0,
+                    track: 0,
+                },
+            },
+            standing: Standings {
+                lines: Default::default(),
+                card: CourseSummary {
+                    map: ArrayString::from(services.name()).unwrap_or_default(),
+                    interval_ns: services.physics().rate.interval().as_nanos() as u32,
+                    max_velocity: services.physics().max_velocity,
+                    ..Default::default()
+                },
+                launch_rank: None,
+                results: completion::Results::default(),
+                pr_ns: None,
+            },
+            feedback: Feedback {
+                notice: PluginNotice::default(),
+                previous_notices: VecDeque::with_capacity(NOTICE_HISTORY - 1),
+                history_evicted: 0,
+                undelivered: 0,
+                notice_overflow: 0,
+                hidden: false,
+                #[cfg(feature = "experimental-extensions")]
+                ext: Default::default(),
+            },
+            grants: Authority {
+                administrator: editor,
+                editor,
+            },
+            replays: ReplayBank {
+                tools_epoch: 1,
                 ..Default::default()
             },
-            launch_rank: None,
-            results: completion::Results::default(),
-            player: Player::default(),
-            selection: None,
-            io: MapState::default(),
-            notice: PluginNotice::default(),
-            previous_notices: VecDeque::with_capacity(NOTICE_HISTORY - 1),
-            history_evicted: 0,
-            undelivered: 0,
-            notice_overflow: 0,
-            track: 0,
-            branch: 0,
-            layout: 0,
-            active: services.shared.courses.clone(),
-            competition: services.shared.competition.clone(),
-            pinned: false,
-            board: Board {
-                map: services.map_id(),
-                sim_version: services.physics().sim_version(),
-                style: Default::default(),
-                content: map.collision.content,
-                rules: [0; 32],
-                stage: 0,
-                track: 0,
-            },
-            clock: 0,
-            timer_tone: None,
-            view_epoch: 0,
-            practice: practice::Practice::default(),
-            inputs: cin::Stream::new(services.physics()),
-            timer: trial::TrialState::new(
-                services.physics(),
-                services.setup().features.zones && services.setup().features.replays,
-            ),
-            ghosts: Default::default(),
-            displaced: None,
-            personal: Default::default(),
-            tools_epoch: 1,
-            watching: None,
-            stance: Stance::Run,
-            attempt: 0,
-            pending_finish: None,
-            pending_replay: None,
-            replay_bookmark: None,
-            repeat: None,
-            wr_ns: None,
-            pr_ns: None,
+            practice: practice::Practice::new(),
         };
         runner.restart(&services, 0)?;
-        runner.ranks(&services)?;
-        for plugin in &mut self.plugins {
-            plugin.on_join(&mut services, &mut runner);
+        runner.ranks(&mut services)?;
+        #[cfg(feature = "experimental-extensions")]
+        if !services.setup().extensions.runner.is_empty() {
+            extensions::Presentation.on_join(services.setup(), &mut runner.feedback);
         }
+        self.observers.deliver(&mut runner, Hook::Join);
         if self.setup().features.mapvote {
             self.ballot.join(runner.id);
         }
         Ok(runner)
     }
-    pub fn leave(&mut self, map: &Map, r: &Runner) {
-        let mut services = Services {
-            map,
-            shared: &mut self.shared,
-        };
-        self.ballot.leave(&mut services, r.id);
-        for plugin in &mut self.plugins {
-            plugin.on_leave(&mut services, r);
+    pub fn leave(&mut self, _map: &Map, r: &Runner) {
+        if self.shared.setup.features.mapvote {
+            self.ballot.leave(&mut self.shared.catalog(), r.id);
         }
+        self.observers.leave(r.id);
     }
     /// Restart on the current track via the same reset as a runner command.
     pub fn restart(&mut self, map: &Map, runner: &mut Runner) -> Result<()> {
@@ -1147,7 +1174,7 @@ impl Host {
             map,
             shared: &mut self.shared,
         };
-        runner.restart(&services, runner.track)
+        runner.restart(&services, runner.core.track)
     }
     pub fn layout_epoch(&self) -> u32 {
         self.shared.epoch
@@ -1186,21 +1213,15 @@ impl Host {
         Ok(())
     }
     pub fn refresh_ranks(&mut self, map: &Map, r: &mut Runner) -> Result<()> {
-        let services = Services {
-            map,
-            shared: &mut self.shared,
-        };
-        r.refresh_replays(services.db())?;
-        r.ranks(&services)
-    }
-    pub fn tick(&mut self, map: &Map, clock: u32) {
         let mut services = Services {
             map,
             shared: &mut self.shared,
         };
-        for plugin in &mut self.plugins {
-            plugin.on_tick(&mut services, clock);
-        }
+        r.refresh_replays(services.db());
+        r.ranks(&mut services)
+    }
+    pub fn tick(&mut self, _map: &Map, clock: u32) {
+        self.observers.tick(clock);
     }
 
     pub fn command(&mut self, map: &Map, runner: &mut Runner, line: &str) -> Result<()> {
@@ -1217,9 +1238,9 @@ impl Host {
             if services.setup().features.practice
                 && services.setup().features.zones
                 && services.setup().mode == Mode::Surf
-                && services.course(runner.track)?.stages > 0
+                && services.course(runner.core.track)?.stages > 0
             {
-                return practice::repeat(&mut services, runner, args, drill);
+                return transition::repeat(&mut services, runner, args, drill);
             }
             ensure!(
                 !drill,
@@ -1228,11 +1249,14 @@ impl Host {
         }
         if matches!(cmd.action, Action::DeleteRecord | Action::Invalidate) {
             let name = cmd.name.as_str();
-            ensure!(runner.administrator, "administrator permission required");
+            ensure!(
+                runner.grants.administrator,
+                "administrator permission required"
+            );
             let (id, reason) = if cmd.action == Action::DeleteRecord {
                 let wr = services
                     .db()
-                    .best(runner.board, None)?
+                    .best(runner.core.board, None)?
                     .context("no record on this board")?;
                 (wr.id, args)
             } else {
@@ -1244,7 +1268,7 @@ impl Host {
                 runner.id,
                 if reason.is_empty() { name } else { reason },
             )?;
-            runner.ranks(&services)?;
+            runner.ranks(&mut services)?;
             runner.notice(format_args!("Invalidation requested for run {}", id.0));
             return Ok(());
         }
@@ -1261,52 +1285,79 @@ impl Host {
             | Action::VoteChoice(_)
                 if services.setup().features.mapvote =>
             {
-                return self.ballot.command(&mut services, runner, cmd);
+                let mut member = runner.member();
+                self.ballot
+                    .command(&mut services.shared.catalog(), &mut member, cmd)?;
+                if member.nomination_changed {
+                    runner.replays.tools_changed();
+                }
+                return Ok(());
             }
             Action::Shortcut(_) if services.setup().mode != Mode::Bhop => {
                 bail!("style shortcuts require bhop")
             }
             _ => {}
         }
-        let plugin = if cmd.action == Action::Custom {
-            self.plugins
-                .iter_mut()
-                .find(|p| p.commands().contains(&cmd.name.as_str()))
-        } else {
-            cmd.action
-                .handler()
-                .and_then(|h| self.handlers[h as usize])
-                .and_then(|i| self.plugins.get_mut(i))
+        if cmd.action == Action::Custom {
+            return self.observers.command(runner, cmd);
         }
-        .context("unknown command, try !help")?;
-        plugin.on_command(&mut services, runner, cmd)
+        let setup = services.setup();
+        match cmd.action.handler() {
+            Some(Handler::Maps) => {
+                mapvote::Maps.on_command(&mut services.shared.catalog(), &mut runner.member(), cmd)
+            }
+            Some(Handler::Navigation) => modes::Navigation.on_command(&mut services, runner, cmd),
+            Some(Handler::Surf) if setup.mode == Mode::Surf => {
+                modes::Surf.on_command(&mut services, runner, cmd)
+            }
+            Some(Handler::Timing) if setup.features.zones => self
+                .timing
+                .as_mut()
+                .context("missing timer")?
+                .on_command(&mut services, runner, cmd),
+            Some(Handler::Records) if setup.features.zones => {
+                records::PersonalBests.on_command(&mut services, runner, cmd)
+            }
+            Some(Handler::Replays) if setup.features.replays => {
+                let mut ports = services.replay_ports(&mut self.playback);
+                runner.with_replay(|r| replays::Replays.on_command(&mut ports, r, cmd))
+            }
+            Some(Handler::Practice) if setup.features.practice => {
+                runner.practice_command(&services, cmd)
+            }
+            #[cfg(feature = "experimental-extensions")]
+            Some(Handler::Presentation) if !setup.extensions.runner.is_empty() => {
+                extensions::Presentation.on_command(services.setup(), &mut runner.feedback, cmd)
+            }
+            _ => bail!("unknown command, try !help"),
+        }
     }
 
     /// Adopt an edit before the next snapshot, even for an earlier slot
     /// in this tick. Detached attempts retain their pinned proof layout.
     pub fn sync_course(&mut self, map: &Map, runner: &mut Runner) -> Result<()> {
-        let services = Services {
+        let mut services = Services {
             map,
             shared: &mut self.shared,
         };
-        if runner.layout != services.shared.epoch
+        if runner.core.layout != services.shared.epoch
             && services.shared.overtime
             && runner.phase() == Phase::Running
         {
-            runner.pinned = true;
+            runner.core.pinned = true;
         }
         // A protected attempt owns its exact movement, timer and proof
         // layout. Keep the finish panel until a reset, even after promotion.
-        if runner.layout != services.shared.epoch
-            && !(runner.pinned && matches!(runner.phase(), Phase::Running | Phase::Finished))
+        if runner.core.layout != services.shared.epoch
+            && !(runner.core.pinned && matches!(runner.phase(), Phase::Running | Phase::Finished))
         {
-            let track = if services.courses().track(runner.track).is_some() {
-                runner.track
+            let track = if services.courses().track(runner.core.track).is_some() {
+                runner.core.track
             } else {
                 0
             };
             runner.restart(&services, track)?;
-            runner.ranks(&services)?;
+            runner.ranks(&mut services)?;
             runner.notice(format_args!("Course updated. Run reset."));
         }
         Ok(())
@@ -1315,26 +1366,26 @@ impl Host {
     /// The caller decides when a fixed tick occurs. A command has no
     /// control over tick duration or the number of steps performed.
     pub fn step(&mut self, map: &Map, runner: &mut Runner, input: UserCmd) -> Result<Step> {
+        self.events.tape = None;
         self.events.pending.clear();
         self.events.worlds.clear();
-        runner.air_tick = None;
+        runner.core.air_tick = None;
         self.sync_course(map, runner)?;
         let mut services = Services {
             map,
             shared: &mut self.shared,
         };
-        let input = if practice::retry(&services, runner)? {
+        let input = if runner.retry(&services) {
             runner.player.look()
         } else {
             input
         };
-        runner.clock = runner.clock.wrapping_add(1);
-        self.events.clock = runner.clock;
+        runner.core.clock = runner.core.clock.wrapping_add(1);
         let before = runner.player;
         let mut input = if input.valid() { input } else { before.look() };
         // Apply chat/console changes at the same boundary as slot keys,
         // before capture. An explicit key in this command takes precedence.
-        if let Some(tool) = runner.selection.take()
+        if let Some(tool) = runner.core.selection.take()
             && input.buttons & carve_sim::buttons::EQUIP == 0
         {
             input.buttons |= tool.bits();
@@ -1346,16 +1397,17 @@ impl Host {
                 if runner.phase() != Phase::Running
                     && (runner.phase() != Phase::Ready || before.grounded())
                 {
-                    runner.inputs.idle();
+                    runner.core.inputs.idle();
                 }
-                runner.inputs.push(&before, &runner.io, input)?;
+                runner.core.inputs.push(&before, &runner.io, input)?;
             }
             map.step_course(
                 &services.physics(),
                 Some(
                     &runner
+                        .core
                         .active
-                        .track(runner.track)
+                        .track(runner.core.track)
                         .context("missing active course")?
                         .rules,
                 ),
@@ -1369,7 +1421,7 @@ impl Host {
         }
         if result.died || !runner.player.position.is_finite() || !runner.player.velocity.is_finite()
         {
-            runner.restart(&services, runner.track)?;
+            runner.restart(&services, runner.core.track)?;
             runner.notice(format_args!("Respawned"));
             return Ok(result);
         }
@@ -1382,65 +1434,70 @@ impl Host {
             input,
             result,
         };
+        let mut selected = None;
+        #[cfg(feature = "experimental-extensions")]
+        let mut sample = None;
         if !runner.watching() {
             let t = detect::sample(
-                runner.clock as u32,
+                runner.core.clock as u32,
                 services.physics(),
                 &runner.player,
                 &movement,
-                &mut runner.previous,
+                &mut runner.core.previous,
             );
-            runner.air_tick = Some(detect::AirTick::from_sample(t, &runner.player, &movement));
-            if runner.competition.ranked() {
-                runner.monitor.observe(t);
+            runner.core.air_tick = Some(detect::AirTick::from_sample(t, &runner.player, &movement));
+            if runner.core.competition.ranked() {
+                runner.core.monitor.observe(t);
             }
             #[cfg(feature = "experimental-extensions")]
-            if runner.ext.is_some() {
-                runner.present_sample(t);
+            {
+                sample = Some(t);
+            }
+            if let Some(timing) = &mut self.timing {
+                let captured = timing.capture(&mut services, runner, &movement, events)?;
+                let compared = captured.compare(&mut services, runner)?;
+                selected = compared
+                    .submit(&mut services, runner)
+                    .inspect_err(|_| runner.core.timer.invalidate())?;
+            } else {
+                runner
+                    .core
+                    .timer
+                    .observe_untimed(services.setup().mode, &runner.player, &movement);
             }
         }
-        for plugin in &mut self.plugins {
-            let m = result.movement;
-            if m.jumped {
-                plugin.on_audio(runner, AudioCue::Jump);
-            }
-            if m.landed {
-                plugin.on_audio(runner, AudioCue::Land);
-            }
-            if m.ramp_touch {
-                plugin.on_audio(runner, AudioCue::RampTouch);
-            }
-            plugin.on_move(&mut services, runner, &movement, events)?;
-        }
-        let mut selected = None;
-        for event in events.pending.drain(..) {
-            for plugin in &mut self.plugins {
-                plugin.on_event(&mut services, runner, event)?;
-            }
-            // The comparison has now been computed against the old PR.
-            if let Some(cue) = event.cue(runner) {
-                if cue.timer().is_some() {
-                    cue.prefer(&mut selected);
-                } else {
-                    for plugin in &mut self.plugins {
-                        plugin.on_audio(runner, cue);
-                    }
-                }
-            }
-        }
-        // A durable main finish owns this edge, even if a split and the
-        // finish plane were both crossed during one simulation command.
-        if let Some(cue) = selected
-            && (runner.phase() != Phase::Finished || cue.priority() >= AudioCue::Finish.priority())
-        {
-            runner.emit_tone(runner.clock, cue, &mut self.plugins);
+        if let Some(cue) = selected {
+            runner.emit_tone(runner.clock(), cue);
         }
         for record in &events.worlds {
             record.apply(runner);
         }
-        if runner.card.stage != runner.card_stage() {
+        if runner.standing.card.stage != runner.card_stage() {
             runner.stage_ranks(&services)?;
         }
+        // The entire authoritative step, including submission and result
+        // publication, is complete before any optional observer sees it.
+        if services.setup().features.replays && (events.tape.is_some() || runner.replays.active()) {
+            let started = events.pending.iter().any(|e| matches!(e, Event::Start));
+            let mut ports = services.replay_ports(&mut self.playback);
+            let tape = events.tape.take();
+            if let Err(e) = runner.with_replay(|r| {
+                if let Some(tape) = tape {
+                    r.bank
+                        .finished_replay(ReplayLoad::personal(tape, r.name), r.clock);
+                }
+                replays::Replays.advance(&mut ports, r, started)
+            }) {
+                runner.drop_playback();
+                runner.notice(format_args!("Replay unavailable  •  {e}"));
+            }
+        }
+        #[cfg(feature = "experimental-extensions")]
+        if let Some(t) = sample {
+            runner.feedback.present_sample(t);
+        }
+        self.observers
+            .publish(runner, &movement, &events.pending, selected);
         Ok(result)
     }
 }

@@ -7,14 +7,14 @@ use trial::{TrialEdge, TrialEvents, TrialFrame, TrialState};
 
 impl Runner {
     pub(super) fn just_finished(&self, id: u64) -> bool {
-        self.phase() == Phase::Finished && self.pending_finish == Some(id)
+        self.phase() == Phase::Finished && self.core.pending_finish == Some(id)
     }
 
     /// Called only at the detached world's configured hard ceiling.
     /// No partial attempt is submitted as a finish.
     pub fn retire_attempt(&mut self) {
         if self.phase() == Phase::Running {
-            self.timer.invalidate();
+            self.core.timer.invalidate();
             self.notice(format_args!(
                 "Overtime limit reached • returning to a live channel"
             ));
@@ -23,7 +23,77 @@ impl Runner {
 }
 
 #[derive(Default)]
-pub(super) struct Timing(Box<TrialEvents>);
+pub(super) struct Timing {
+    trial: Box<TrialEvents>,
+    staged: Box<Submissions>,
+}
+
+// Each TrialEdge::Finish contributes at most one sealed submission. Reuse
+// bounded scratch for the entire world, including simultaneous stage edges.
+type Submissions = ArrayVec<carve_db::Submission, { trial::MAX_TICK_FINISHES }>;
+
+#[must_use]
+pub(super) struct Captured<'a> {
+    events: &'a mut Events,
+    staged: &'a mut Submissions,
+}
+
+#[must_use]
+pub(super) struct Compared<'a> {
+    captures: Captured<'a>,
+    cue: Option<AudioCue>,
+}
+
+impl<'a> Captured<'a> {
+    /// Compare *every* edge against the old lines before a local commit
+    /// can replace either the PR or WR. This consumes the capture.
+    pub(super) fn compare(self, s: &mut Services<'_>, r: &mut Runner) -> Result<Compared<'a>> {
+        let mut cue = None;
+        for &event in &self.events.pending {
+            if let Some(edge) = records::resolve(s, r, event)? {
+                edge.prefer(&mut cue);
+            }
+        }
+        Ok(Compared {
+            captures: self,
+            cue,
+        })
+    }
+}
+
+impl Compared<'_> {
+    pub(super) fn submit(self, s: &mut Services<'_>, r: &mut Runner) -> Result<Option<AudioCue>> {
+        let Captured { events, staged } = self.captures;
+        let mut cue = self.cue;
+        for attempt in staged.drain(..) {
+            let run = attempt.run;
+            if let Some(writer) = &mut events.writer {
+                let main = run.board == r.board();
+                let id = writer.enqueue(attempt, main, r.clock())?;
+                if main {
+                    r.core.pending_finish = Some(id);
+                }
+            } else {
+                let outcome = s.save_local(&attempt)?;
+                if outcome.world_record {
+                    events
+                        .worlds
+                        .try_push(WorldRecord::new(run, &attempt.splits))
+                        .map_err(|_| anyhow::anyhow!("too many simultaneous records"))?;
+                }
+                let complete = Event::Complete(run, outcome);
+                events.emit(complete)?;
+                if let Some(edge) = records::resolve(s, r, complete)? {
+                    edge.prefer(&mut cue);
+                }
+            }
+        }
+        // A durable main finish owns this edge even on a split tick.
+        Ok(cue.filter(|c| {
+            r.phase() != Phase::Finished || c.priority() >= AudioCue::Finish.priority()
+        }))
+    }
+}
 
 impl Timing {
     fn advance(
@@ -36,21 +106,24 @@ impl Timing {
         let frame = TrialFrame {
             mode: s.setup().mode,
             cfg: s.physics(),
-            course: r.active.track(r.track).context("missing active track")?,
-            board: r.board,
+            course: r
+                .core
+                .active
+                .track(r.core.track)
+                .context("missing active track")?,
+            board: r.core.board,
             player_id: r.id,
-            clock: r.clock,
+            clock: r.core.clock,
             player: &r.player,
             map: s.map,
             io: &r.io,
             movement: m,
             starts_closed: s.shared.starts_closed,
         };
-        r.timer.step(frame, &mut self.0)?;
+        r.core.timer.step(frame, &mut self.trial)?;
         let mut over_limit = false;
-        let mut completed = None;
-        for i in 0..self.0.edges().len() {
-            match self.0.edges()[i] {
+        for i in 0..self.trial.edges().len() {
+            match self.trial.edges()[i] {
                 TrialEdge::Zone {
                     kind,
                     number,
@@ -64,46 +137,55 @@ impl Timing {
                 TrialEdge::PracticeFinish(elapsed, stats) => r.practice_finish(elapsed, stats),
                 TrialEdge::Start => {
                     r.clear_result();
-                    r.launch_rank = r.card.rank;
+                    r.standing.launch_rank = r.standing.card.rank;
                     events.emit(Event::Start)?;
                 }
                 TrialEdge::Split(split) => events.emit(Event::Split(split))?,
                 TrialEdge::Finish(index) => {
-                    let (run, splits, replay) = self.0.take(index);
-                    let main = run.board == r.board;
+                    let (run, splits, replay) = self.trial.take(index);
+                    let main = run.board == r.core.board;
                     if main {
                         r.complete(run);
                     }
                     // Stage edges inside a main attempt must never replace its finish.
                     if main && let Some(data) = replay.as_deref() {
-                        completed = Some(ReplayLoad::personal(run, &r.name, splits, data));
+                        events.tape = Some(facts::FinishTape {
+                            run,
+                            splits: splits.into(),
+                            ghost: data.into(),
+                        });
                     }
                     let Some(rules) = r
+                        .core
                         .competition
                         .eligible(r.id, run.board.style)
-                        .filter(|_| !r.repeat.is_some_and(|v| v.drill))
+                        .filter(|_| !r.practice.repeat.is_some_and(|v| v.drill))
                     else {
                         if main {
                             events.emit(Event::Unranked(run))?;
                         }
                         continue;
                     };
-                    if run.ticks > rules.max_ticks || r.inputs.count() > rules.max_ticks {
+                    if run.ticks > rules.max_ticks || r.core.inputs.count() > rules.max_ticks {
                         // A stage and the main course can finish in one sweep.
                         over_limit = true;
                         continue;
                     }
                     events.eligible += 1;
-                    let course = r.active.track(r.track).context("missing active track")?;
+                    let course = r
+                        .core
+                        .active
+                        .track(r.core.track)
+                        .context("missing active track")?;
                     let manifest = cin::VerificationManifest::new(
                         s.physics(),
                         s.setup().mode,
-                        r.board.stage,
+                        r.core.board.stage,
                         course,
                         &r.player,
                         &r.io,
                     )?;
-                    let inputs = r.inputs.seal(&manifest, course, run, splits)?;
+                    let inputs = r.core.inputs.seal(&manifest, course, run, splits)?;
                     let attempt = rules.submission(
                         s.shared.playback_map.as_ref(),
                         run,
@@ -111,31 +193,25 @@ impl Timing {
                         replay,
                         inputs,
                     )?;
-                    if let Some(writer) = &mut events.writer {
-                        let id = writer.enqueue(attempt, main, events.clock)?;
-                        if main {
-                            r.pending_finish = Some(id);
-                        }
-                    } else {
-                        ensure!(
-                            rules.proof.wr == WrVerification::Local,
-                            "ranked record worker unavailable"
-                        );
-                        let outcome = s.save_local(&attempt)?;
-                        if outcome.world_record {
-                            let record = WorldRecord::new(run, splits);
-                            events
-                                .worlds
-                                .try_push(record)
-                                .map_err(|_| anyhow::anyhow!("too many simultaneous records"))?;
-                        }
-                        events.emit(Event::Complete(run, outcome))?;
-                    }
+                    ensure!(
+                        events.writer.is_some() || rules.proof.wr == WrVerification::Local,
+                        "ranked record worker unavailable"
+                    );
+                    self.staged
+                        .try_push(attempt)
+                        .map_err(|_| anyhow::anyhow!("too many simultaneous finishes"))?;
                 }
             }
         }
-        if let Some(tape) = completed {
-            r.finished_replay(tape, s.name());
+        if let Some(tape) = &events.tape {
+            r.notify(
+                Tone::Plain,
+                format_args!(
+                    "Finished {} in {} · !ghost within 30s to save (s1–s3)",
+                    s.name(),
+                    Time(tape.run.elapsed_ns)
+                ),
+            );
         }
         if over_limit {
             r.notify(
@@ -145,22 +221,19 @@ impl Timing {
         }
         Ok(())
     }
-}
 
-impl Plugin for Timing {
-    fn on_move(
-        &mut self,
+    pub(super) fn capture<'a>(
+        &'a mut self,
         s: &mut Services<'_>,
         r: &mut Runner,
         m: &Movement,
-        events: &mut Events,
-    ) -> Result<()> {
-        if r.watching() {
-            return Ok(());
-        }
+        events: &'a mut Events,
+    ) -> Result<Captured<'a>> {
+        self.staged.clear();
         let prior = r.phase();
         if let Err(e) = self.advance(s, r, m, events) {
-            r.timer.invalidate();
+            self.staged.clear();
+            r.core.timer.invalidate();
             return Err(e);
         }
         if events.pending.iter().any(|e| matches!(e, Event::Start))
@@ -170,17 +243,24 @@ impl Plugin for Timing {
             r.change_attempt();
         }
         if r.phase() == Phase::Practice && prior != Phase::Practice {
-            r.stance = Stance::Practice;
             r.clear_result();
-            r.timer_tone = None;
-            r.inputs.clear();
+            r.core.timer_tone = None;
+            r.core.inputs.clear();
         }
-        Ok(())
+        Ok(Captured {
+            events,
+            staged: &mut self.staged,
+        })
     }
 
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+    pub(super) fn on_command(
+        &mut self,
+        s: &mut Services<'_>,
+        r: &mut Runner,
+        cmd: Command<'_>,
+    ) -> Result<()> {
         if cmd.action == Action::Zones || cmd.args.is_empty() {
-            let course = s.course(r.track)?;
+            let course = s.course(r.core.track)?;
             r.notice(format_args!(
                 "{:?} zones • {} volume{} • {} stage{} • {}{}",
                 s.courses().source,
@@ -193,7 +273,7 @@ impl Plugin for Timing {
                 } else {
                     "incomplete"
                 },
-                if r.editor {
+                if r.grants.editor {
                     "  |  !zone start / end / cp N / stage N / new / select"
                 } else {
                     ""
@@ -203,7 +283,10 @@ impl Plugin for Timing {
         }
         ensure!(!r.watching(), "Leave replay with !spec or !r");
         ensure!(!s.shared.scratch, "Scratch storage is read-only");
-        ensure!(r.editor, "only authorized course editors can place zones");
+        ensure!(
+            r.grants.editor,
+            "only authorized course editors can place zones"
+        );
         edit::apply(s, r, cmd.args)
     }
 }

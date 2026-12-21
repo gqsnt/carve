@@ -59,8 +59,8 @@ fn verify(
     ensure!(
         splits.len() == usize::from(stages.saturating_sub(1))
             && best.run.elapsed_ns == original.readout().elapsed_ns
-            && runner.wr_ns == Some(best.run.elapsed_ns)
-            && runner.pr_ns == runner.wr_ns,
+            && runner.wr_ns() == Some(best.run.elapsed_ns)
+            && runner.pr_ns() == runner.wr_ns(),
         "lost run"
     );
     let mut total = match reference {
@@ -177,7 +177,7 @@ fn verify(
                 println!("frame {index} brush edits {current:?}");
                 edits.push((index, current));
             }
-            for bot in &runner.ghosts {
+            for bot in runner.ghosts() {
                 ensure!(
                     bot.as_ref().is_some_and(|b| b.pose == f),
                     "bot mismatch at {index}"
@@ -275,7 +275,7 @@ fn verify(
                     .readout()
                     .watching
                     .is_some_and(|w| w.world && w.buttons == f.buttons)
-                && runner.ghosts[0].as_ref().is_some_and(|b| b.pose == f),
+                && runner.ghosts()[0].as_ref().is_some_and(|b| b.pose == f),
             "watch at {i}"
         );
     }

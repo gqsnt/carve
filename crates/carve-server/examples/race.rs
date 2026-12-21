@@ -182,8 +182,8 @@ fn main() -> Result<()> {
         ensure!(
             r.phase() == Phase::Finished
                 && r.hud_facts().elapsed_ns == expected
-                && r.pr_ns == Some(expected)
-                && r.wr_ns == Some(expected),
+                && r.pr_ns() == Some(expected)
+                && r.wr_ns() == Some(expected),
             "runner {i}"
         );
     }

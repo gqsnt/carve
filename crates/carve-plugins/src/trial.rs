@@ -210,10 +210,10 @@ pub struct TrialFrame<'a> {
     pub starts_closed: bool,
 }
 
-const MAX_CROSSINGS: usize = 32;
+pub(super) const MAX_CROSSINGS: usize = 32;
 // Each crossing can produce a section + main finish. Previously accumulated
 // splits occur at most once per attempt, plus at most two new ones per edge.
-const MAX_TICK_FINISHES: usize = MAX_CROSSINGS * 2;
+pub(super) const MAX_TICK_FINISHES: usize = MAX_CROSSINGS * 2;
 const MAX_FINISH_SPLITS: usize = MAX_ZONES * 2 + MAX_CROSSINGS * 2;
 
 #[derive(Clone, Copy)]
@@ -988,12 +988,13 @@ impl TrialState {
     pub fn reset(&mut self, course: &Course, cfg: Physics, p: &Player, stage: u16) -> Result<()> {
         let route = course.route(stage)?;
         let inside = route.starting(course, p, cfg);
-        self.in_start = inside;
-        self.in_end = route.ending(course, p, cfg);
         ensure!(
             inside || stage == 0,
             "Stage spawn is outside the start zone"
         );
+        ensure!(course.gates.len() <= MAX_ZONES, "too many gates");
+        self.in_start = inside;
+        self.in_end = route.ending(course, p, cfg);
         // The only airborne exception is a stationary reset at the
         // certified spawn of a floating Start. Never grant it on entry.
         let ready = inside
@@ -1012,7 +1013,6 @@ impl TrialState {
         self.stages = course.stages + 1;
         // Bound each buffer by the course, not 512 entries per runner on a
         // linear map with no checkpoints. Reset clears without shrinking.
-        ensure!(course.gates.len() <= MAX_ZONES, "too many gates");
         self.checkpoints = if course.stages == 0 {
             course.gates.len() as u16
         } else {
@@ -1169,4 +1169,4 @@ impl TrialState {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

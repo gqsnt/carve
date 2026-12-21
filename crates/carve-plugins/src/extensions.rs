@@ -3,6 +3,7 @@
 use super::*;
 use carve_ext_abi::*;
 use carve_extensions::{Descriptor, RUNNER, WORLD};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 impl Extensions {
     pub fn validate(&self) -> Result<()> {
@@ -35,6 +36,7 @@ struct Instance {
     name: &'static str,
     slot: SlotId,
     observer: Box<dyn Observer>,
+    disabled: bool,
 }
 pub(super) struct Runtime {
     dispatches: u64,
@@ -48,10 +50,13 @@ impl Runtime {
         Self {
             dispatches: 0,
             instances: descriptors
-                .map(|d| Instance {
-                    name: d.name,
-                    slot: d.slot,
-                    observer: (d.build)(d.slot),
+                .filter_map(|d| {
+                    Some(Instance {
+                        name: d.name,
+                        slot: d.slot,
+                        observer: catch_unwind(AssertUnwindSafe(|| (d.build)(d.slot))).ok()?,
+                        disabled: false,
+                    })
                 })
                 .collect(),
             defs: Definitions::default(),
@@ -63,17 +68,30 @@ impl Runtime {
     fn handle(&mut self, event: ExtEvent, target: Option<&str>) -> Option<Message> {
         let mut note = None;
         for instance in &mut self.instances {
-            if target.is_some_and(|name| name != instance.name) {
+            if instance.disabled || target.is_some_and(|name| name != instance.name) {
                 continue;
             }
             let slot = instance.slot;
             let index = slot.index();
             self.dispatches = self.dispatches.saturating_add(1);
-            let granted = instance.observer.capabilities() & (NOTICE | WIDGET);
-            instance.observer.dispatch(event, &mut |e| {
-                if granted & e.capability() == 0 {
-                    return;
-                }
+            // An instance can only stage effects. Discard its entire batch
+            // on overflow or panic before touching any shared widget slots.
+            let mut effects = ArrayVec::<ExtEffect, 8>::new();
+            let mut overflow = false;
+            let observer = &mut instance.observer;
+            let dispatch = catch_unwind(AssertUnwindSafe(|| {
+                let granted = observer.capabilities() & (NOTICE | WIDGET);
+                observer.dispatch(event, &mut |e| {
+                    if granted & e.capability() != 0 && effects.try_push(e).is_err() {
+                        overflow = true;
+                    }
+                });
+            }));
+            if dispatch.is_err() || overflow {
+                instance.disabled = true;
+                continue;
+            }
+            for e in effects {
                 match e {
                     ExtEffect::Notice(text)
                         if !text.trim().is_empty() && !text.chars().any(char::is_control) =>
@@ -101,12 +119,12 @@ impl Runtime {
                     }
                     _ => {}
                 }
-            });
+            }
         }
         note
     }
 }
-impl Runner {
+impl Feedback {
     pub fn extension_dispatch_count(&self) -> u64 {
         self.ext.as_ref().map_or(0, |runtime| runtime.dispatches)
     }
@@ -125,6 +143,7 @@ impl Runner {
     fn present(&mut self, event: ExtEvent, target: Option<&str>) {
         if let Some(ext) = &mut self.ext
             && let Some(text) = ext.handle(event, target)
+            && self.undelivered < NOTICE_HISTORY
         {
             self.notice(format_args!("{text}"));
         }
@@ -142,27 +161,32 @@ impl Runner {
 }
 
 pub(super) struct Presentation;
-impl Plugin for Presentation {
-    fn on_join(&mut self, s: &mut Services<'_>, r: &mut Runner) {
-        let enabled = &s.setup().extensions.runner;
+impl Presentation {
+    pub(super) fn on_join(&mut self, s: &Setup, r: &mut Feedback) {
+        let enabled = &s.extensions.runner;
         r.ext = Some(Box::new(Runtime::new(
             RUNNER
                 .iter()
                 .filter(|d| enabled.iter().any(|n| n == d.name)),
         )));
-        let mode = match s.setup().mode {
+        let mode = match s.mode {
             Mode::Bhop => ModeHint::Bhop,
             Mode::Surf => ModeHint::Surf,
         };
         r.present(ExtEvent::Init { mode }, None);
     }
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+    pub(super) fn on_command(
+        &mut self,
+        s: &Setup,
+        r: &mut Feedback,
+        cmd: Command<'_>,
+    ) -> Result<()> {
         let (name, arg) = cmd
             .args
             .split_once(' ')
             .context("!widget <name> <0..255>")?;
         ensure!(
-            s.setup().extensions.runner.iter().any(|n| n == name),
+            s.extensions.runner.iter().any(|n| n == name),
             "unknown widget"
         );
         r.present(
@@ -249,6 +273,39 @@ mod tests {
                 stats[2] += u32::from(stats[0] == 1 && t.air_cap > 0.);
             }
             assert_eq!(stats, [2, expected, 7], "{style:?}");
+        }
+    }
+
+    #[test]
+    fn panicking_or_overflowing_widgets_commit_nothing_and_disarm() {
+        struct Fault(bool);
+        impl Observer for Fault {
+            fn capabilities(&self) -> u8 {
+                NOTICE
+            }
+            fn dispatch(&mut self, _: ExtEvent, emit: &mut dyn FnMut(ExtEffect)) {
+                let effect = ExtEffect::Notice(Message::from("partial reply").unwrap());
+                emit(effect);
+                assert!(!self.0, "observer fixture");
+                for _ in 0..8 {
+                    emit(effect);
+                }
+            }
+        }
+        for build in [
+            (|_| Box::new(Fault(true)) as Box<dyn Observer>) as fn(SlotId) -> Box<dyn Observer>,
+            |_| Box::new(Fault(false)) as Box<dyn Observer>,
+        ] {
+            let d = Descriptor {
+                name: "fault",
+                slot: SlotId::new(1).unwrap(),
+                build,
+            };
+            let mut ext = Runtime::new(std::iter::once(&d));
+            assert_eq!(ext.handle(ExtEvent::Reset, None), None);
+            assert_eq!(ext.handle(ExtEvent::Reset, None), None);
+            assert_eq!(ext.dispatches, 1);
+            assert!(ext.instances[0].disabled);
         }
     }
 

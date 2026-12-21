@@ -447,3 +447,23 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "experimental-extensions"))]
+#[test]
+fn shared_signal_masks_match_abi_v4() {
+    use carve_ext_abi as abi;
+    assert_eq!(abi::VERSION, 4);
+    assert_eq!(
+        [GROUND, JUMP, TELEPORT, WALK, PRESSED, AIR, TURN_KEY, STRAFE],
+        [
+            abi::GROUND,
+            abi::JUMP,
+            abi::TELEPORT,
+            abi::WALK,
+            abi::PRESSED,
+            abi::AIR,
+            abi::TURN_KEY,
+            abi::STRAFE
+        ],
+    );
+}

@@ -19,6 +19,23 @@ use std::{
     time::Instant,
 };
 
+pub(crate) fn resolve_competition(
+    auth: &carve_net::auth::Policy,
+    requested: Option<NetworkCompetition>,
+) -> Result<NetworkCompetition> {
+    let trusted = auth.has_trusted_issuer();
+    ensure!(
+        trusted || requested != Some(NetworkCompetition::Ranked),
+        "competition = ranked requires a trusted Ed25519 issuer in auth.issuer or auth.keys"
+    );
+    auth.validate()?;
+    Ok(requested.unwrap_or(if trusted {
+        NetworkCompetition::Ranked
+    } else {
+        NetworkCompetition::Practice
+    }))
+}
+
 /// Operator-only settings live alongside the wire policy in TOML. Only
 /// the public issuer policy reaches the network endpoint.
 #[derive(Debug, Default, Deserialize)]
@@ -219,30 +236,24 @@ impl ServerConfig {
     }
 
     pub fn network_competition(&self) -> Result<NetworkCompetition> {
-        let trusted = self.auth.has_trusted_issuer();
-        ensure!(
-            trusted || self.competition != Some(NetworkCompetition::Ranked),
-            "competition = ranked requires a trusted Ed25519 issuer in auth.issuer or auth.keys"
-        );
-        self.auth.validate()?;
-        Ok(self.competition.unwrap_or(if trusted {
-            NetworkCompetition::Ranked
-        } else {
-            NetworkCompetition::Practice
-        }))
+        resolve_competition(&self.auth, self.competition)
+    }
+
+    pub(crate) fn ranked_policy(&self, features: Features) -> Result<carve_plugins::RankedPolicy> {
+        self.verifier.validate()?;
+        let mut policy = carve_plugins::RankedPolicy::standard(features.replays);
+        if let Some(rule) = self.hub.ruleset.as_ref() {
+            policy.styles = rule.styles.as_slice().into();
+            policy.proof = rule.proof;
+        }
+        policy.max_ticks = self.verifier.max_ranked_ticks;
+        policy.validate(features.replays)?;
+        Ok(policy)
     }
 
     fn validate(&mut self) -> Result<Features> {
         let competition = self.network_competition()?;
         self.verifier.validate()?;
-        if competition == NetworkCompetition::Ranked
-            && let Some(r) = &self.hub.ruleset
-        {
-            ensure!(
-                r.proof.require_cin && r.proof.wr == carve_plugins::WrVerification::Verify,
-                "ranked proof requires CIN and WR verification"
-            );
-        }
         self.chat.validate()?;
         ensure!(
             self.postgres_env.is_some() == self.blob_dir.is_some(),
@@ -305,16 +316,9 @@ impl ServerConfig {
             competition == NetworkCompetition::Practice || features.zones,
             "ranked play requires zones"
         );
-        ensure!(
-            competition != NetworkCompetition::Ranked
-                || features.replays
-                || !self
-                    .hub
-                    .ruleset
-                    .as_ref()
-                    .is_some_and(|r| r.proof.require_ghost),
-            "ranked ghost policy requires replays"
-        );
+        if competition == NetworkCompetition::Ranked {
+            self.ranked_policy(features)?;
+        }
         Ok(features)
     }
 
@@ -525,16 +529,6 @@ impl Rotation {
             extensions: c.extensions.clone(),
             rotation: target.map_or(&self.cycle, |t| t.maps()).clone(),
         };
-        let policy = c.network_competition()?;
-        if policy == NetworkCompetition::Ranked {
-            ensure!(
-                c.hub
-                    .ruleset
-                    .as_ref()
-                    .is_none_or(|r| r.mode == setup.mode && r.tickrate == physics.rate),
-                "ranked Hub ruleset mismatch"
-            );
-        }
         let db: Box<dyn Store> = if let Some(service) = &self.storage {
             service.world_gameplay(
                 name,
@@ -555,28 +549,17 @@ impl Rotation {
                 .context("load map catalog")?;
             Box::new(db)
         };
+        let durability = db.durability();
+        let mut server = Server::configured_capacity(arena.clone(), physics, db, setup, capacity)?;
+        server.prepare_network(Some(c))?;
         println!(
-            "storage {} competition={}",
-            db.durability(),
-            if policy == NetworkCompetition::Ranked {
+            "storage {durability} competition={}",
+            if server.host.competition().ranked() {
                 "ranked"
             } else {
                 "unranked"
             }
         );
-        let mut server =
-            Server::configured_capacity(arena.clone(), physics, db, setup, capacity, Some(policy))?;
-        if policy == NetworkCompetition::Ranked {
-            let rule = c.hub.ruleset.as_ref();
-            server.host.ranked_policy(
-                rule.map_or(&carve_plugins::NETWORK_STYLES[..], |r| r.styles.as_slice()),
-                rule.map_or(
-                    carve_plugins::ProofPolicy::standard(true, self.features.replays),
-                    |r| r.proof,
-                ),
-                c.verifier.max_ranked_ticks,
-            )?;
-        }
         if let Some(target) = target {
             ensure!(
                 target.pool.permits(server.host.map_tier()),
@@ -584,7 +567,6 @@ impl Rotation {
             );
             server.host.set_control(target.control);
         }
-        server.auth = c.auth.policy.clone();
         server.set_chat_policy(c.chat)?;
         ensure!(
             c.owners

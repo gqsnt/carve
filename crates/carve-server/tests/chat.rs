@@ -5,7 +5,7 @@ use carve_db::AccountId;
 use carve_net::chat::{self, bit};
 use carve_server::Server;
 fn serial(s: &Server, i: usize) -> u32 {
-    s.session(i).unwrap().runner.notice.serial
+    s.session(i).unwrap().runner.latest_notice().serial
 }
 fn latest(s: &Server, i: usize) -> carve_net::ordered::Event {
     s.session(i)

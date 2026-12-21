@@ -1,7 +1,109 @@
 //! Storage capabilities. Worlds own a Store, while readers need only a
 //! projection and replay preparation needs only permission to fetch media.
 use super::*;
-use std::sync::Arc;
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
+
+/// The union of changes since the subscriber last consumed a projection.
+/// Each board or account is included at most once, even when the worker
+/// replaces several unread projections. Scope is local to the mounted map.
+#[derive(Default, Debug)]
+pub struct Revisions {
+    pub(crate) through: i64,
+    pub(crate) policy: bool,
+    pub(crate) course: bool,
+    pub(crate) tier: bool,
+    pub(crate) reset: bool,
+    full: bool,
+    boards: HashSet<Board>,
+    accounts: HashSet<AccountId>,
+}
+impl Revisions {
+    pub(crate) fn access(policy: bool) -> Self {
+        Self {
+            policy,
+            ..Default::default()
+        }
+    }
+    pub fn all() -> Self {
+        Self {
+            full: true,
+            ..Default::default()
+        }
+    }
+    pub fn through(&self) -> i64 {
+        self.through
+    }
+    pub fn changed(&self) -> bool {
+        self.policy() || self.course() || self.ranks()
+    }
+    pub fn policy(&self) -> bool {
+        self.full || self.policy
+    }
+    pub fn course(&self) -> bool {
+        self.full || self.course
+    }
+    pub fn tier(&self) -> bool {
+        self.full || self.tier
+    }
+    pub fn ranks(&self) -> bool {
+        self.tier() || self.reset || !self.boards.is_empty() || !self.accounts.is_empty()
+    }
+    pub fn board(&self, board: Board) -> bool {
+        self.full || self.reset || self.boards.contains(&board)
+    }
+    pub fn account(&self, id: AccountId) -> bool {
+        self.full || self.accounts.contains(&id)
+    }
+    // A disconnected or slow consumer cannot accumulate an unbounded
+    // history. A complete refresh at the new cursor is always safe.
+    fn bound(&mut self) {
+        if self.boards.len() + self.accounts.len() > 512 {
+            self.full = true;
+            self.boards.clear();
+            self.accounts.clear();
+        }
+    }
+    pub(crate) fn score(&mut self, board: Board) {
+        if !self.full && !self.reset {
+            self.boards.insert(board);
+            self.bound();
+        }
+    }
+    pub(crate) fn rename(&mut self, id: AccountId) {
+        if !self.full {
+            self.accounts.insert(id);
+            self.bound();
+        }
+    }
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.full |= other.full;
+        self.policy |= other.policy;
+        self.course |= other.course;
+        self.tier |= other.tier;
+        self.reset |= other.reset;
+        for &b in &other.boards {
+            self.score(b);
+        }
+        for &id in &other.accounts {
+            self.rename(id);
+        }
+    }
+}
+
+/// A live projection borrows the holder's display name. SQL-backed
+/// offline callers can provide the same facts from owned rows.
+pub struct Leader<'a> {
+    pub id: RecordId,
+    pub player: AccountId,
+    pub ns: u64,
+    pub name: Cow<'a, str>,
+    pub provenance: Provenance,
+}
+pub struct Standing<'a> {
+    pub world: Option<Leader<'a>>,
+    pub total: usize,
+    pub personal: Option<(usize, RecordId, u64)>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Durability {
@@ -58,6 +160,28 @@ pub trait BoardReader: Send {
     fn player_rank(&self, board: Board, query: &str) -> Result<Option<usize>>;
     fn rank(&self, board: Board, player: PlayerId) -> Result<Ranking>;
     fn splits(&self, record: RecordId) -> Result<Vec<Split>>;
+    fn shared_splits(&self, id: RecordId) -> Result<Option<Arc<[Split]>>> {
+        let line = self.splits(id)?;
+        Ok((!line.is_empty()).then(|| Arc::from(line)))
+    }
+    fn board_standing(&self, board: Board, player: PlayerId) -> Result<Standing<'_>> {
+        let world = self.best(board, None)?.map(|r| Leader {
+            id: r.id,
+            player: r.run.player,
+            ns: r.run.elapsed_ns,
+            name: Cow::Owned(r.name),
+            provenance: r.provenance,
+        });
+        let r = self.rank(board, player)?;
+        Ok(Standing {
+            world,
+            total: r.total,
+            personal: r.personal.map(|(i, r)| (i, r.id, r.run.elapsed_ns)),
+        })
+    }
+    fn tier_value(&self, map: MapId) -> Result<Option<u8>> {
+        Ok(self.tier(map)?.and_then(|v| v.tier))
+    }
     fn stage_times(&self, board: Board, player: PlayerId) -> Result<(Option<u64>, Option<u64>)> {
         Ok((
             self.best(board, None)?.map(|r| r.run.elapsed_ns),
@@ -197,6 +321,15 @@ pub trait Backend: Send {
         true
     }
     fn poll(&mut self) -> Result<bool>;
+    /// Backends without precise scope information must never silently
+    /// lose an update. The default positive response refreshes everything.
+    fn poll_revisions(&mut self) -> Result<Revisions> {
+        Ok(if self.poll()? {
+            Revisions::all()
+        } else {
+            Revisions::default()
+        })
+    }
     fn project(&mut self, map: MapId) -> Result<Projection> {
         let mut p = Projection::default();
         p.epoch = self.cursor()?;
@@ -220,3 +353,18 @@ pub trait Backend: Send {
 
 pub trait Store: BoardReader + RecordSink + AdminPort + MediaReader + Backend {}
 impl<T: BoardReader + RecordSink + AdminPort + MediaReader + Backend> Store for T {}
+
+#[test]
+fn unread_scope_union_falls_back_to_full_invalidation_at_the_bound() {
+    let mut changes = Revisions::default();
+    let mut fresh = Revisions::default();
+    for i in 0..512 {
+        fresh.rename(AccountId(i));
+    }
+    changes.merge(&fresh);
+    assert!(!changes.policy() && !changes.account(AccountId(513)));
+    changes.rename(AccountId(512));
+    assert!(
+        changes.policy() && changes.course() && changes.tier() && changes.account(AccountId(513))
+    );
+}

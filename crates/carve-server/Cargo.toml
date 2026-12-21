@@ -27,6 +27,7 @@ socket2.workspace = true
 signal-hook = { version = "0.3.18", default-features = false }
 
 [dev-dependencies]
+carve-plugins = { workspace = true, features = ["test-support"] }
 stats_alloc = "0.1.10"
 ed25519-dalek.workspace = true
 carve-db = {workspace=true,features=["test-support"]}

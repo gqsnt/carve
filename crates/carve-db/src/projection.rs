@@ -5,6 +5,23 @@ use anyhow::{Context, bail};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+/// Live projection reads on the calling thread, for isolated refresh measurements.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub struct RankReads {
+    pub ranks: usize,
+    pub splits: usize,
+    pub shared: usize,
+}
+#[cfg(feature = "test-support")]
+thread_local! {
+    static READS: std::cell::Cell<RankReads> = std::cell::Cell::default();
+}
+#[cfg(feature = "test-support")]
+pub fn take_rank_reads() -> RankReads {
+    READS.take()
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Scores {
     pub rows: Vec<Record>,
@@ -89,6 +106,13 @@ impl Projection {
         });
         self.through.remove(&map);
         self.unavailable.remove(&map);
+    }
+    /// Called before indexing clears dirty flags. Only changed boards
+    /// require rank work, even if the SQL signal names the whole map.
+    pub(crate) fn pending_boards(&self) -> impl Iterator<Item = Board> + '_ {
+        self.boards
+            .iter()
+            .filter_map(|(&b, t)| t.dirty.then_some(b))
     }
     pub(crate) fn indexed(&mut self) {
         if self.standings_dirty {
@@ -212,7 +236,7 @@ pub(crate) struct Live {
     pub(crate) names: BTreeMap<AccountId, (String, String)>,
     pub(crate) zone_edit: Option<(u64, Vec<Zone>)>,
     pub(crate) next_edit: u64,
-    pub(crate) dirty: bool,
+    pub(crate) dirty: Revisions,
     pub(crate) directory: std::cell::RefCell<BTreeMap<Principal, AccountId>>,
     pub(crate) name: String,
     pub(crate) revision: u32,
@@ -307,12 +331,70 @@ impl BoardReader for Live {
             .map(|i| i + 1))
     }
     fn rank(&self, b: Board, p: AccountId) -> Result<Ranking> {
+        #[cfg(feature = "test-support")]
+        READS.with(|cell| {
+            let mut r = cell.get();
+            r.ranks += 1;
+            cell.set(r);
+        });
         Ok(Ranking {
             total: self.data.board(b).len(),
             personal: self.data.at(b, p),
         })
     }
+    fn board_standing(&self, board: Board, player: PlayerId) -> Result<Standing<'_>> {
+        #[cfg(feature = "test-support")]
+        READS.with(|cell| {
+            let mut r = cell.get();
+            r.ranks += 1;
+            cell.set(r);
+        });
+        let table = self.data.boards.get(&board);
+        let rows = table.map_or(&[][..], |t| t.rows.as_slice());
+        let world = rows.first().map(|r| Leader {
+            id: r.id,
+            player: r.run.player,
+            ns: r.run.elapsed_ns,
+            name: self
+                .data
+                .renamed
+                .get(&r.run.player)
+                .unwrap_or(&r.name)
+                .as_str()
+                .into(),
+            provenance: r.provenance,
+        });
+        let personal = table.and_then(|t| {
+            let &i = t.by_player.get(&player)?;
+            let r = rows.get(i)?;
+            Some((i + 1, r.id, r.run.elapsed_ns))
+        });
+        Ok(Standing {
+            world,
+            total: rows.len(),
+            personal,
+        })
+    }
+    fn tier_value(&self, map: MapId) -> Result<Option<u8>> {
+        self.verify_map(map)?;
+        Ok(self.data.tier.get(&map).and_then(|v| v.tier))
+    }
+    fn shared_splits(&self, id: RecordId) -> Result<Option<Arc<[Split]>>> {
+        #[cfg(feature = "test-support")]
+        READS.with(|cell| {
+            let mut r = cell.get();
+            r.shared += 1;
+            cell.set(r);
+        });
+        Ok(self.data.splits.get(&id).cloned())
+    }
     fn splits(&self, id: RecordId) -> Result<Vec<Split>> {
+        #[cfg(feature = "test-support")]
+        READS.with(|cell| {
+            let mut r = cell.get();
+            r.splits += 1;
+            cell.set(r);
+        });
         Ok(self
             .data
             .splits
@@ -430,7 +512,7 @@ impl RecordSink for Live {
         if v.saved.is_some() {
             // Publish volatile board updates through the same change signal
             // as durable writes, including PB rank changes for other runners.
-            self.dirty = true;
+            self.dirty.score(run.board);
             data.add(record, splits.to_vec());
             data.indexed();
         }
@@ -549,16 +631,17 @@ impl AdminPort for Live {
             match d.action {
                 Action::Tier { tier, map } => {
                     view.set_tier(map, tier);
+                    self.dirty.tier = true;
                 }
                 Action::Edit { zones, map } => {
                     view.zones.insert(map, Arc::new(zones));
+                    self.dirty.course = true;
                 }
                 Action::Report { .. } => {
                     bail!("moderation notes require persistent storage")
                 }
-                _ => {}
+                _ => self.dirty.policy = true,
             }
-            self.dirty = true;
         }
         Ok(())
     }
@@ -569,7 +652,7 @@ impl AdminPort for Live {
             w.send(worker::Work::Tier(tier))?
         } else {
             Arc::make_mut(&mut self.data).set_tier(map, tier);
-            self.dirty = true;
+            self.dirty.tier = true;
         }
         Ok(())
     }
@@ -603,8 +686,8 @@ impl AdminPort for Live {
             "invalid eligibility transition"
         );
         self.reviews.insert(id, status);
-        self.dirty = true;
         let b = gone.run.board;
+        self.dirty.score(b);
         let p = gone.run.player;
         let data = Arc::make_mut(&mut self.data);
         if let Some(rows) = data.boards.get_mut(&b) {
@@ -654,7 +737,7 @@ impl AdminPort for Live {
             Arc::make_mut(&mut self.data)
                 .zones
                 .insert(map, Arc::new(zones.to_vec()));
-            self.dirty = true;
+            self.dirty.course = true;
         }
         Ok(())
     }
@@ -751,12 +834,16 @@ impl Backend for Live {
         true
     }
     fn poll(&mut self) -> Result<bool> {
+        Ok(self.poll_revisions()?.changed())
+    }
+    fn poll_revisions(&mut self) -> Result<Revisions> {
         let Some(w) = &mut self.worker else {
-            let dirty = std::mem::take(&mut self.dirty);
-            if dirty {
+            let mut dirty = std::mem::take(&mut self.dirty);
+            if dirty.changed() {
                 let v = Arc::make_mut(&mut self.data);
                 v.epoch = v.epoch.checked_add(1).context("epoch exhausted")?;
             }
+            dirty.through = self.data.epoch;
             return Ok(dirty);
         };
         w.poll(&mut self.data, &mut self.zone_edit)

@@ -127,6 +127,55 @@ fn configured_map_timer_horizons_fit_word_27() -> Result<()> {
 }
 
 #[test]
+fn binding_a_supplied_world_preserves_the_configured_network_policy() -> Result<()> {
+    use carve_plugins::{IdentityScope, NetworkCompetition, ProofPolicy, RankedPolicy};
+    use carve_sim::Style;
+    let (_f, mut c) = fleet()?;
+    let rule = c.hub.ruleset.as_mut().context("ruleset")?;
+    rule.styles = vec![Style::Normal];
+    rule.proof.require_ghost = false;
+    c.verifier.max_ranked_ticks = 1873;
+    let expected = RankedPolicy {
+        styles: [Style::Normal].into(),
+        proof: ProofPolicy::standard(true, false),
+        max_ticks: 1873,
+    };
+    let name = c.mapcycle[0].clone();
+    let mut world = c.prepare(None, None)?.load(&name)?;
+    let check = |w: &World| -> Result<()> {
+        let rules = w.host.competition().rules().context("missing rules")?;
+        assert_eq!(rules.identity(), IdentityScope::Signed);
+        assert_eq!(rules.policy(), expected);
+        assert!(!rules.allows_style(Style::Scroll));
+        assert!(
+            rules.proof().retention().require_cin && rules.proof().retention().require_revision
+        );
+        Ok(())
+    };
+    check(&world)?;
+    for styles in [
+        vec![],
+        vec![Style::Normal, Style::Normal],
+        vec![Style::LowGravity],
+    ] {
+        let bad = RankedPolicy {
+            styles: styles.into(),
+            ..expected.clone()
+        };
+        assert!(
+            world
+                .host
+                .configure_network(NetworkCompetition::Ranked, Some(bad))
+                .is_err()
+        );
+        check(&world)?;
+    }
+    let bound = ServerRuntime::single(world, "127.0.0.1:0".parse()?)?;
+    check(bound.landing().context("world")?)?;
+    Ok(())
+}
+
+#[test]
 fn typed_pools_ruleset_slot_validation_and_legacy_toml() -> Result<()> {
     let old: ServerConfig = toml::from_str(include_str!("../../../../config/server.toml"))?;
     old.hub.validate()?;
@@ -2010,7 +2059,7 @@ fn automatic_stages_expire_without_a_simulation_tick_and_ineligible_heads_do_no_
                     .session(p)
                     .unwrap()
                     .runner
-                    .notice
+                    .latest_notice()
                     .text
                     .contains("bhop_eazy_v2")
             );

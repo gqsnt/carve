@@ -2,40 +2,100 @@ use super::*;
 use carve_sim::game::{Comparison, Delta, Gate};
 use std::sync::Arc;
 
+use carve_db::{Provenance, RecordId, Revisions};
+use std::collections::HashMap;
+
 #[derive(Default)]
 pub(super) struct Lines {
     personal: Option<Arc<[Split]>>,
+    personal_id: Option<RecordId>,
     world: Option<Arc<[Split]>>,
+    leader: Leader,
+}
+
+#[derive(Default)]
+enum Leader {
+    #[default]
+    Vacant,
+    // A durable result can precede its named projection. No previous
+    // holder or provenance may be displayed during that interval.
+    Pending(u64),
+    Published {
+        ns: u64,
+        account: PlayerId,
+        name: Option<ArrayString<48>>,
+        historical: bool,
+    },
+}
+impl Leader {
+    fn published(ns: u64, account: PlayerId, name: &str, provenance: Provenance) -> Self {
+        Self::Published {
+            ns,
+            account,
+            name: ArrayString::from(name).ok(),
+            historical: provenance == Provenance::LegacyImported,
+        }
+    }
+}
+
+struct CachedLine {
+    id: RecordId,
+    // Missing splits are a cached result too.
+    splits: Option<Arc<[Split]>>,
+}
+
+#[derive(Default)]
+pub(super) struct WorldLines(HashMap<Board, CachedLine>);
+impl WorldLines {
+    fn get(
+        &mut self,
+        db: &dyn BoardReader,
+        board: Board,
+        id: RecordId,
+    ) -> Result<Option<Arc<[Split]>>> {
+        if let Some(line) = self.0.get(&board).filter(|line| line.id == id) {
+            return Ok(line.splits.clone());
+        }
+        let splits = db.shared_splits(id)?;
+        self.0.insert(
+            board,
+            CachedLine {
+                id,
+                splits: splits.clone(),
+            },
+        );
+        Ok(splits)
+    }
 }
 
 impl Runner {
-    fn line(db: &dyn BoardReader, id: carve_db::RecordId) -> Result<Option<Arc<[Split]>>> {
-        let splits = db.splits(id)?;
-        Ok((!splits.is_empty()).then(|| Arc::from(splits)))
+    pub fn wr_ns(&self) -> Option<u64> {
+        match self.standing.lines.leader {
+            Leader::Vacant => None,
+            Leader::Pending(ns) | Leader::Published { ns, .. } => Some(ns),
+        }
     }
 
-    fn record_identity(&mut self, wr: Option<&Record>) {
-        self.card.wr_ns = wr.map(|r| r.run.elapsed_ns);
-        self.card.historical =
-            wr.is_some_and(|r| r.provenance == carve_db::Provenance::LegacyImported);
-        self.card.holder = wr.and_then(|r| ArrayString::from(&r.name).ok());
+    fn pending_wr(&mut self, ns: u64) {
+        if self.wr_ns().is_none_or(|old| ns < old) {
+            self.standing.lines.leader = Leader::Pending(ns);
+        }
     }
-
     /// Read by both the local HUD and the change-only reliable publisher.
     /// No board queries are made by either presentation path.
     pub fn context(&self) -> CourseSummary {
-        let mut card = self.card;
-        card.track = self.board.track;
-        card.style = self.board.style;
-        // A live WR can arrive ahead of the board publication that
-        // identifies its holder. Never carry the old badge across that gap.
-        if card.wr_ns != self.wr_ns {
-            card.holder = None;
-            card.historical = false;
-            card.wr_ns = self.wr_ns;
-        }
-        card.pb_ns = self.pr_ns;
-        card.invalid_prespeed = self.timer.main.invalid_prespeed;
+        let mut card = self.standing.card;
+        card.track = self.core.board.track;
+        card.style = self.core.board.style;
+        card.wr_ns = self.wr_ns();
+        (card.holder, card.historical) = match self.standing.lines.leader {
+            Leader::Published {
+                name, historical, ..
+            } => (name, historical),
+            Leader::Pending(_) | Leader::Vacant => (None, false),
+        };
+        card.pb_ns = self.standing.pr_ns;
+        card.invalid_prespeed = self.core.timer.main.invalid_prespeed;
         if self.phase() != Phase::Finished {
             card.finish = None;
             card.rank_gain = None;
@@ -43,65 +103,120 @@ impl Runner {
         card
     }
     pub(super) fn card_stage(&self) -> u16 {
-        if self.timer.stages > 1 {
-            self.timer.stage
+        if self.core.timer.stages > 1 {
+            self.core.timer.stage
         } else {
             0
         }
     }
-    pub(super) fn stage_ranks(&mut self, s: &Services<'_>) -> Result<()> {
+    fn stage_board(&self, mode: Mode) -> Option<Board> {
         let stage = self.card_stage();
-        self.card.stage = stage;
-        self.card.stage_wr_ns = None;
-        self.card.stage_pb_ns = None;
-        if stage != 0 {
-            let Some(course) = self.active_course() else {
-                return Ok(());
-            };
-            let board = Board {
-                stage,
-                rules: course.board_rules(s.setup().mode, stage, self.board.style),
-                ..self.board
-            };
-            (self.card.stage_wr_ns, self.card.stage_pb_ns) = s.db().stage_times(board, self.id)?;
+        if stage == 0 {
+            return None;
         }
+        Some(Board {
+            stage,
+            rules: self
+                .active_course()?
+                .board_rules(mode, stage, self.core.board.style),
+            ..self.core.board
+        })
+    }
+
+    pub(super) fn stage_ranks(&mut self, s: &Services<'_>) -> Result<()> {
+        self.standing.card.stage = self.card_stage();
+        (
+            self.standing.card.stage_wr_ns,
+            self.standing.card.stage_pb_ns,
+        ) = match self.stage_board(s.setup().mode) {
+            Some(board) => s.db().stage_times(board, self.id)?,
+            None => (None, None),
+        };
         Ok(())
     }
-    pub(super) fn ranks(&mut self, s: &Services<'_>) -> Result<()> {
-        let db = s.db();
-        let wr = db.best(self.board, None)?;
-        let ranking = db.rank(self.board, self.id)?;
-        self.card.tier = db.tier(self.board.map)?.and_then(|t| t.tier);
-        self.record_identity(wr.as_ref());
-        self.card.rank = ranking.personal.as_ref().and_then(|(place, _)| {
-            Some(((*place).try_into().ok()?, ranking.total.try_into().ok()?))
-        });
+
+    pub(super) fn ranks(&mut self, s: &mut Services<'_>) -> Result<()> {
+        let db = s.shared.db.as_ref();
+        let ranking = db.board_standing(self.core.board, self.id)?;
+        let tier = db.tier_value(self.core.board.map)?;
+        let mut lines = Lines::default();
+        let mut world_id = None;
+        if let Some(wr) = ranking.world {
+            lines.leader = Leader::published(wr.ns, wr.player, &wr.name, wr.provenance);
+            lines.world = s.shared.world_lines.get(db, self.core.board, wr.id)?;
+            world_id = Some(wr.id);
+        } else {
+            s.shared.world_lines.0.remove(&self.core.board);
+        }
+        let mut rank = None;
+        if let Some((place, id, _)) = ranking.personal {
+            rank = Some((place.try_into()?, ranking.total.try_into()?));
+            lines.personal_id = Some(id);
+            lines.personal = if world_id == Some(id) {
+                lines.world.clone()
+            } else if self.standing.lines.personal_id == Some(id) {
+                self.standing.lines.personal.clone()
+            } else {
+                db.shared_splits(id)?
+            };
+        }
+        self.standing.card.tier = tier;
+        self.standing.card.rank = rank;
         if self.phase() == Phase::Finished {
-            self.card.rank_gain = self
-                .card
-                .rank
-                .and_then(|rank| completion::gain(self.launch_rank, rank));
+            self.standing.card.rank_gain =
+                rank.and_then(|rank| completion::gain(self.standing.launch_rank, rank));
         }
-        let pr = ranking.personal.map(|(_, r)| r);
-        if let (Some(record), Some(rank)) = (&pr, self.card.rank) {
-            self.results.rank(record.id, rank);
+        if let (Some(id), Some(rank)) = (lines.personal_id, rank) {
+            self.standing.results.rank(id, rank);
         }
-        let world = if let Some(record) = &wr {
-            Self::line(db, record.id)?
-        } else {
-            None
-        };
-        let personal = if wr.as_ref().map(|r| r.id) == pr.as_ref().map(|r| r.id) {
-            world.clone()
-        } else if let Some(record) = &pr {
-            Self::line(db, record.id)?
-        } else {
-            None
-        };
-        self.wr_ns = wr.map(|r| r.run.elapsed_ns);
-        self.pr_ns = pr.map(|r| r.run.elapsed_ns);
-        self.lines = Lines { world, personal };
+        self.standing.pr_ns = ranking.personal.map(|(_, _, ns)| ns);
+        self.standing.lines = lines;
         self.stage_ranks(s)
+    }
+}
+
+impl Host {
+    /// A PB changes every place on the board. A stage or tier publication
+    /// alone doesn't require reading the main board or either split line.
+    pub fn refresh_changed(
+        &mut self,
+        map: &Map,
+        runner: &mut Runner,
+        changed: &Revisions,
+    ) -> Result<()> {
+        let main = changed.board(runner.core.board);
+        if main
+            || runner
+                .watched_replay()
+                .is_some_and(|b| changed.board(b.record.run.board))
+            || (0..COMPARISONS).any(|i| {
+                runner
+                    .comparison(i)
+                    .is_some_and(|b| changed.board(b.record.run.board))
+            })
+        {
+            runner.refresh_replays(self.boards());
+        }
+        let mut services = Services {
+            map,
+            shared: &mut self.shared,
+        };
+        if main
+            || changed.account(runner.id)
+            || matches!(runner.standing.lines.leader, Leader::Published { account, .. } if changed.account(account))
+        {
+            return runner.ranks(&mut services);
+        }
+        if changed.tier() {
+            runner.standing.card.tier = services.db().tier_value(runner.core.board.map)?;
+        }
+        if runner
+            .stage_board(services.setup().mode)
+            .is_some_and(|b| changed.board(b))
+        {
+            runner.stage_ranks(&services)?;
+        }
+        Ok(())
     }
 }
 
@@ -113,7 +228,7 @@ pub struct WorldRecord {
 }
 
 impl WorldRecord {
-    pub(super) fn new(run: Run, splits: &[Split]) -> Self {
+    pub fn new(run: Run, splits: &[Split]) -> Self {
         Self {
             run,
             splits: (!splits.is_empty()).then(|| Arc::from(splits)),
@@ -121,19 +236,27 @@ impl WorldRecord {
     }
 
     pub(super) fn apply_personal(&self, runner: &mut Runner) {
-        if runner.board == self.run.board
+        if runner.core.board == self.run.board
             && runner.id == self.run.player
-            && runner.pr_ns.is_none_or(|t| t >= self.run.elapsed_ns)
+            && runner
+                .standing
+                .pr_ns
+                .is_none_or(|t| t >= self.run.elapsed_ns)
         {
-            runner.pr_ns = Some(self.run.elapsed_ns);
-            runner.lines.personal.clone_from(&self.splits);
+            if runner.standing.pr_ns != Some(self.run.elapsed_ns) {
+                runner.standing.lines.personal_id = None;
+            }
+            runner.standing.pr_ns = Some(self.run.elapsed_ns);
+            runner.standing.lines.personal.clone_from(&self.splits);
         }
     }
 
     pub fn apply(&self, runner: &mut Runner) {
-        if runner.board == self.run.board && runner.wr_ns.is_none_or(|t| t >= self.run.elapsed_ns) {
-            runner.wr_ns = Some(self.run.elapsed_ns);
-            runner.lines.world.clone_from(&self.splits);
+        if runner.core.board == self.run.board
+            && runner.wr_ns().is_none_or(|t| t >= self.run.elapsed_ns)
+        {
+            runner.pending_wr(self.run.elapsed_ns);
+            runner.standing.lines.world.clone_from(&self.splits);
             self.apply_personal(runner);
         }
     }
@@ -202,7 +325,7 @@ pub(super) fn status(outcome: Outcome) -> &'static str {
 fn finish(r: &mut Runner, run: Run, result: Outcome) {
     // The transaction captures the two previous records before replacement.
     let speed = run.finish_speed.unwrap_or_default();
-    r.timer.comparison = Some(Comparison {
+    r.core.timer.comparison = Some(Comparison {
         gate: Gate::Finish,
         speed,
         personal: result
@@ -212,19 +335,20 @@ fn finish(r: &mut Runner, run: Run, result: Outcome) {
             .previous_world_ns
             .map(|t| delta(run.elapsed_ns, speed, t, result.previous_world_speed)),
     });
-    r.wr_ns = Some(
+    r.pending_wr(
         result
             .previous_world_ns
             .map_or(run.elapsed_ns, |v| v.min(run.elapsed_ns)),
     );
-    r.pr_ns = Some(
+    r.standing.pr_ns = Some(
         result
             .previous_personal_ns
             .map_or(run.elapsed_ns, |v| v.min(run.elapsed_ns)),
     );
     if result.saved.is_some() && !result.world_record {
-        r.lines.personal =
-            (!r.timer.main.splits.is_empty()).then(|| Arc::from(r.timer.main.splits.as_slice()));
+        r.standing.lines.personal_id = None;
+        r.standing.lines.personal = (!r.core.timer.main.splits.is_empty())
+            .then(|| Arc::from(r.core.timer.main.splits.as_slice()));
     }
 }
 
@@ -278,12 +402,17 @@ impl fmt::Display for Time {
     }
 }
 
-impl Plugin for PersonalBests {
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+impl PersonalBests {
+    pub(super) fn on_command(
+        &mut self,
+        s: &mut Services<'_>,
+        r: &mut Runner,
+        cmd: Command<'_>,
+    ) -> Result<()> {
         match cmd.action {
             Action::WorldRecord | Action::PersonalBest => {
                 let stage = if cmd.args.is_empty() {
-                    r.board.stage
+                    r.core.board.stage
                 } else {
                     cmd.args
                         .parse::<u16>()
@@ -291,21 +420,24 @@ impl Plugin for PersonalBests {
                 };
                 let board = Board {
                     stage,
-                    rules: s
-                        .course(r.track)?
-                        .board_rules(s.setup().mode, stage, r.board.style),
-                    ..r.board
+                    rules: s.course(r.core.track)?.board_rules(
+                        s.setup().mode,
+                        stage,
+                        r.core.board.style,
+                    ),
+                    ..r.core.board
                 };
                 let world = cmd.action == Action::WorldRecord;
                 let title = if world { "WR" } else { "PR" };
                 let record = s.db().best(board, (!world).then_some(r.id))?;
-                if board == r.board {
+                if board == r.core.board {
                     let time = record.as_ref().map(|b| b.run.elapsed_ns);
                     if world {
-                        r.record_identity(record.as_ref());
-                        r.wr_ns = time;
+                        r.standing.lines.leader = record.as_ref().map_or(Leader::Vacant, |b| {
+                            Leader::published(b.run.elapsed_ns, b.run.player, &b.name, b.provenance)
+                        });
                     } else {
-                        r.pr_ns = time;
+                        r.standing.pr_ns = time;
                     }
                 }
                 if let Some(record) = record {
@@ -366,11 +498,11 @@ impl Plugin for PersonalBests {
     fn on_event(&mut self, s: &mut Services<'_>, r: &mut Runner, event: Event) -> Result<()> {
         match event {
             Event::Start => {
-                r.card.finish = None;
-                r.card.rank_gain = None;
+                r.standing.card.finish = None;
+                r.standing.card.rank_gain = None;
             }
             Event::Split(split) => {
-                r.timer.comparison = Some(compare(split, &r.lines));
+                r.core.timer.comparison = Some(compare(split, &r.standing.lines));
                 r.notify(
                     Tone::Split,
                     format_args!(
@@ -382,7 +514,7 @@ impl Plugin for PersonalBests {
                 );
             }
             Event::Unranked(run) => {
-                r.timer.comparison = Some(Comparison {
+                r.core.timer.comparison = Some(Comparison {
                     gate: Gate::Finish,
                     speed: run.finish_speed.unwrap_or_default(),
                     personal: None,
@@ -395,8 +527,8 @@ impl Plugin for PersonalBests {
             }
             Event::Complete(run, result) => {
                 let status = status(result);
-                if run.board == r.board {
-                    r.results.confirm(result);
+                if run.board == r.core.board {
+                    r.standing.results.confirm(result);
                     finish(r, run, result);
                     if !s.shared.db.live()
                         || s.shared.db.durability() == carve_db::Durability::Volatile
@@ -459,4 +591,14 @@ impl Plugin for PersonalBests {
         }
         Ok(())
     }
+}
+
+/// Local submissions and durable receipts use the same result and cue path.
+pub(super) fn resolve(
+    s: &mut Services<'_>,
+    r: &mut Runner,
+    event: Event,
+) -> Result<Option<AudioCue>> {
+    PersonalBests.on_event(s, r, event)?;
+    Ok(event.cue(r).filter(|cue| cue.timer().is_some()))
 }

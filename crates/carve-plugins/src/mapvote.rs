@@ -8,6 +8,34 @@ use std::{
 pub const EXTENSION: Duration = Duration::from_secs(300);
 pub(super) struct Maps;
 
+/// Only the catalog and a one-announcement outbox are visible to a vote.
+pub(super) struct Catalog<'a> {
+    pub setup: &'a Setup,
+    pub name: &'a str,
+    pub courses: &'a Courses,
+    pub physics: Physics,
+    pub announcement: &'a mut Option<Announcement>,
+}
+impl Catalog<'_> {
+    fn announce(
+        &mut self,
+        topic: Topic,
+        tone: Tone,
+        except: Option<PlayerId>,
+        message: fmt::Arguments<'_>,
+    ) {
+        *self.announcement = Some(Announcement::new(topic, tone, except, message));
+    }
+}
+
+pub(super) struct Member<'a> {
+    pub id: PlayerId,
+    pub name: &'a str,
+    pub track: u16,
+    pub feedback: &'a mut Feedback,
+    pub nomination_changed: bool,
+}
+
 fn page<'a>(args: &'a str, default: &'a str) -> (&'a str, usize) {
     let (a, b) = args.rsplit_once(' ').unwrap_or((default, args));
     if let Ok(n) = b.parse::<u16>() {
@@ -16,11 +44,11 @@ fn page<'a>(args: &'a str, default: &'a str) -> (&'a str, usize) {
     (args, 0)
 }
 
-fn list(s: &Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
+fn list(s: &Catalog<'_>, r: &mut Member<'_>, args: &str) -> Result<()> {
     let (query, page) = page(args, "");
     let pattern = query.to_ascii_lowercase();
     let mut names = s
-        .setup()
+        .setup
         .rotation
         .iter()
         .filter(|n| pattern.is_empty() || n.to_ascii_lowercase().contains(&pattern));
@@ -33,48 +61,53 @@ fn list(s: &Services<'_>, r: &mut Runner, args: &str) -> Result<()> {
     for (i, name) in names.by_ref().skip(offset).take(4).enumerate() {
         let _ = write!(message, "{}{}", if i == 0 { "" } else { "  •  " }, name);
     }
-    r.notice(format_args!("{}", message.text));
+    r.feedback.notice(format_args!("{}", message.text));
     Ok(())
 }
 
-impl Plugin for Maps {
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+impl Maps {
+    pub(super) fn on_command(
+        &mut self,
+        s: &mut Catalog<'_>,
+        r: &mut Member<'_>,
+        cmd: Command<'_>,
+    ) -> Result<()> {
         match cmd.action {
             Action::Maps => list(s, r, cmd.args)?,
             Action::Hide => {
                 let hide = match cmd.args {
-                    "" => !r.hidden,
+                    "" => !r.feedback.hidden,
                     "1" | "on" => true,
                     "0" | "off" => false,
                     _ => bail!("!hide [on/off]"),
                 };
-                r.hidden = hide;
-                r.notice(format_args!(
+                r.feedback.hidden = hide;
+                r.feedback.notice(format_args!(
                     "Other runners {}",
                     if hide { "hidden" } else { "visible" }
                 ));
             }
             Action::MapInfo => {
-                let course = s.course(r.track)?;
-                let timing = if !s.setup().features.zones || !course.complete {
+                let course = s.courses.track(r.track).context("unknown course")?;
+                let timing = if !s.setup.features.zones || !course.complete {
                     "practice"
                 } else if course.stages == 0 {
                     "linear"
                 } else {
                     "staged"
                 };
-                let bonuses = s.courses().tracks.len().saturating_sub(1);
-                r.notice(format_args!(
+                let bonuses = s.courses.tracks.len().saturating_sub(1);
+                r.feedback.notice(format_args!(
                     "{}  •  {}  {} Hz  •  {}  •  {} stage{}  •  {} bonus{}  •  air {:.0}",
-                    s.name(),
-                    s.setup().mode.label(),
-                    s.physics().rate.label(),
+                    s.name,
+                    s.setup.mode.label(),
+                    s.physics.rate.label(),
                     timing,
                     course.stages + 1,
                     if course.stages == 0 { "" } else { "s" },
                     bonuses,
                     if bonuses == 1 { "" } else { "es" },
-                    s.physics().air_accel
+                    s.physics.air_accel
                 ));
             }
             _ => bail!("unknown map command"),
@@ -168,14 +201,14 @@ pub struct Ballot {
     access: BallotAccess,
     nomination_epoch: u32,
 }
-impl Host {
-    pub fn nomination_epoch(&self) -> u32 {
-        self.ballot.nomination_epoch
+impl Ballot {
+    pub(super) fn nomination_epoch(&self) -> u32 {
+        self.nomination_epoch
     }
-    pub fn ballot_revision(&self, viewer: PlayerId) -> VoteRevision {
-        let v = self.ballot.auto_vote.as_ref();
+    pub(super) fn revision(&self, viewer: PlayerId) -> VoteRevision {
+        let v = self.auto_vote.as_ref();
         VoteRevision {
-            election_id: self.ballot.election_id,
+            election_id: self.election_id,
             stage: v.map(|v| matches!(v.stage, VoteStage::Extend { .. })),
             my_vote: v
                 .and_then(|v| v.choices.get(&viewer).copied())
@@ -184,20 +217,10 @@ impl Host {
         }
     }
 
-    /// Resolve the vote in this world's immutable pool when publishing private
-    /// menu state. No vote or pool scan is needed on ordinary input ticks.
-    pub fn nomination(&self, player: PlayerId) -> Option<&str> {
-        let i = self
-            .ballot
-            .voters
-            .iter()
-            .find(|v| v.id == player)?
-            .nomination?;
-        self.setup().rotation.get(i).map(String::as_str)
+    pub(super) fn nomination(&self, player: PlayerId) -> Option<usize> {
+        self.voters.iter().find(|v| v.id == player)?.nomination
     }
-}
 
-impl Ballot {
     pub fn new(control: Control) -> Self {
         Self {
             control,
@@ -261,13 +284,13 @@ impl Ballot {
     }
     fn candidates(
         &self,
-        s: &Services<'_>,
+        s: &Catalog<'_>,
         available: impl Iterator<Item = usize>,
     ) -> arrayvec::ArrayVec<usize, 5> {
-        let maps = &s.setup().rotation;
+        let maps = &s.setup.rotation;
         let start = maps
             .iter()
-            .position(|n| n.eq_ignore_ascii_case(s.name()))
+            .position(|n| n.eq_ignore_ascii_case(s.name))
             .map_or(0, |i| i + 1);
         let mut counts = HashMap::<usize, usize>::new();
         for index in self.voters.iter().filter_map(|v| v.nomination) {
@@ -281,10 +304,9 @@ impl Ballot {
         };
         // Stable top five, bounded even for a very large catalog.
         let mut out = arrayvec::ArrayVec::<usize, 5>::new();
-        for idx in available.filter(|&i| {
-            maps.get(i)
-                .is_some_and(|m| !m.eq_ignore_ascii_case(s.name()))
-        }) {
+        for idx in
+            available.filter(|&i| maps.get(i).is_some_and(|m| !m.eq_ignore_ascii_case(s.name)))
+        {
             let at = out.partition_point(|&i| key(i) <= key(idx));
             if at < out.capacity() {
                 if out.is_full() {
@@ -297,7 +319,7 @@ impl Ballot {
     }
     pub(super) fn start_extend_vote(
         &mut self,
-        s: &mut Services<'_>,
+        s: &mut Catalog<'_>,
         available: &[usize],
         reset_mins: u16,
         remaining_secs: u64,
@@ -329,7 +351,7 @@ impl Ballot {
             labels,
             count: 2,
         });
-        let map = s.name().to_owned();
+        let map = s.name.to_owned();
         let mins = remaining_secs / 60;
         let secs = remaining_secs % 60;
         let mut rem = ArrayString::<16>::new();
@@ -348,7 +370,7 @@ impl Ballot {
         );
         true
     }
-    pub(super) fn advance(&mut self, s: &mut Services<'_>, now: Instant) {
+    pub(super) fn advance(&mut self, s: &mut Catalog<'_>, now: Instant) {
         self.now = now;
         // An overdue turn can cross both deadlines. Do not extend the next
         // stage by the scheduler delay. An early unanimous result starts it now.
@@ -358,7 +380,7 @@ impl Ballot {
             self.finish_auto_vote(s, deadline);
         }
     }
-    fn finish_auto_vote(&mut self, s: &mut Services<'_>, ended: Instant) {
+    fn finish_auto_vote(&mut self, s: &mut Catalog<'_>, ended: Instant) {
         let Some(active) = self.auto_vote.take() else {
             return;
         };
@@ -377,7 +399,7 @@ impl Ballot {
                         v.ready = false;
                         v.extend = false;
                     }
-                    let map = s.name().to_owned();
+                    let map = s.name.to_owned();
                     s.announce(
                         crate::Topic::Events,
                         Tone::Vote,
@@ -387,7 +409,7 @@ impl Ballot {
                 } else if candidates.len() >= 2 {
                     let mut labels = [ArrayString::<48>::new(); 5];
                     for (i, &idx) in candidates.iter().enumerate() {
-                        let name = s.setup().rotation.get(idx).map_or("", String::as_str);
+                        let name = s.setup.rotation.get(idx).map_or("", String::as_str);
                         for ch in name.chars() {
                             if labels[i].try_push(ch).is_err() {
                                 break;
@@ -408,7 +430,7 @@ impl Ballot {
                     let mut line = PluginNotice::default();
                     let _ = write!(line, "Vote next map (30s):");
                     for (i, &idx) in candidates.iter().enumerate() {
-                        if let Some(name) = s.setup().rotation.get(idx) {
+                        if let Some(name) = s.setup.rotation.get(idx) {
                             let _ = write!(line, "  !{} {name}", i + 1);
                         }
                     }
@@ -424,7 +446,7 @@ impl Ballot {
                         map: only,
                         rtv: None,
                     });
-                    if let Some(name) = s.setup().rotation.get(only).cloned() {
+                    if let Some(name) = s.setup.rotation.get(only).cloned() {
                         s.announce(
                             crate::Topic::Events,
                             Tone::MapChange,
@@ -449,7 +471,7 @@ impl Ballot {
                         map: winner,
                         rtv: None,
                     });
-                    if let Some(name) = s.setup().rotation.get(winner).cloned() {
+                    if let Some(name) = s.setup.rotation.get(winner).cloned() {
                         s.announce(
                             crate::Topic::Events,
                             Tone::MapChange,
@@ -478,7 +500,7 @@ impl Ballot {
             extend: false,
         });
     }
-    pub(super) fn leave(&mut self, s: &mut Services<'_>, id: PlayerId) {
+    pub(super) fn leave(&mut self, s: &mut Catalog<'_>, id: PlayerId) {
         self.voters.retain(|v| v.id != id);
         let conclude = if let Some(active) = self.auto_vote.as_mut() {
             if let Some(old) = active.choices.remove(&id)
@@ -501,9 +523,9 @@ impl Ballot {
     }
 }
 
-fn choose(s: &Services<'_>, args: &str) -> Result<usize> {
+fn choose(s: &Catalog<'_>, args: &str) -> Result<usize> {
     ensure!(!args.is_empty(), "!nominate <map or unique substring>");
-    let maps = &s.setup().rotation;
+    let maps = &s.setup.rotation;
     let query = args.strip_suffix(".bsp").unwrap_or(args);
     ensure!(!query.is_empty(), "enter a map");
     if let Some(i) = maps.iter().position(|v| v.eq_ignore_ascii_case(query)) {
@@ -520,11 +542,11 @@ fn choose(s: &Services<'_>, args: &str) -> Result<usize> {
 }
 
 impl Ballot {
-    fn winner(&self, s: &Services<'_>) -> Option<usize> {
+    fn winner(&self, s: &Catalog<'_>) -> Option<usize> {
         if let BallotAccess::Selected(index) = self.access {
             return Some(index);
         }
-        self.candidates(s, 0..s.setup().rotation.len())
+        self.candidates(s, 0..s.setup.rotation.len())
             .first()
             .copied()
     }
@@ -533,8 +555,8 @@ impl Ballot {
 impl Ballot {
     fn cast_auto_vote(
         &mut self,
-        s: &mut Services<'_>,
-        r: &mut Runner,
+        s: &mut Catalog<'_>,
+        r: &mut Member<'_>,
         choice: u8,
         expected_extend: Option<bool>,
     ) -> Result<()> {
@@ -573,13 +595,14 @@ impl Ballot {
                 }
             }
             VoteStage::Map { candidates } => s
-                .setup()
+                .setup
                 .rotation
                 .get(candidates[usize::from(choice - 1)])
                 .map_or("option", String::as_str),
         };
         let done = !self.voters.is_empty() && active.choices.len() >= self.voters.len();
-        r.notify(Tone::Vote, format_args!("Voted #{choice} • {label}"));
+        r.feedback
+            .notify(Tone::Vote, format_args!("Voted #{choice} • {label}"));
         if done {
             self.finish_auto_vote(s, self.now);
         }
@@ -588,8 +611,8 @@ impl Ballot {
 
     pub(super) fn command(
         &mut self,
-        s: &mut Services<'_>,
-        r: &mut Runner,
+        s: &mut Catalog<'_>,
+        r: &mut Member<'_>,
         cmd: Command<'_>,
     ) -> Result<()> {
         ensure!(
@@ -658,18 +681,18 @@ impl Ballot {
         let mut note = PluginNotice::default();
         match cmd.action {
             Action::NextMap => {
-                r.notify(
+                r.feedback.notify(
                     Tone::MapChange,
-                    format_args!("Next map  •  {}", s.setup().rotation[winner]),
+                    format_args!("Next map  •  {}", s.setup.rotation[winner]),
                 );
                 return Ok(());
             }
             Action::Nominate => {
                 let i = choose(s, cmd.args)?;
-                let map = &s.setup().rotation[i];
-                ensure!(!map.eq_ignore_ascii_case(s.name()), "Already on {map}");
+                let map = &s.setup.rotation[i];
+                ensure!(!map.eq_ignore_ascii_case(s.name), "Already on {map}");
                 voter.nomination = Some(i);
-                r.tools_changed();
+                r.nomination_changed = true;
                 if ballot_locked {
                     write!(note, "{} nominated {map} (next cycle)", r.name)?;
                 } else {
@@ -694,7 +717,7 @@ impl Ballot {
                 voter.ready = true;
                 let votes = self.voters.iter().filter(|v| v.ready).count();
                 let needed = (self.voters.len() * 3).div_ceil(5);
-                let name = &s.setup().rotation[winner];
+                let name = &s.setup.rotation[winner];
                 if votes >= needed {
                     write!(note, "RTV passed  {votes}/{needed}  •  Changing to {name}")?;
                     let voters = self
@@ -728,7 +751,7 @@ impl Ballot {
         } else {
             Tone::Vote
         };
-        r.notify(tone, format_args!("{}", note.text));
+        r.feedback.notify(tone, format_args!("{}", note.text));
         s.announce(
             crate::Topic::Events,
             tone,

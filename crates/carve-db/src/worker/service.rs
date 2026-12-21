@@ -1,7 +1,7 @@
 //! Priority admissions, ordered writes and one mutable backend per Hub. Map loaders subscribe off
 //! tick. Readers exchange only strong references to immutable views.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -303,6 +303,10 @@ impl<D: Engine> Worker<D> {
             }
             Refresh::Scores(_, after) => {
                 self.counters.score_queries.fetch_add(1, Ordering::Relaxed);
+                ensure!(
+                    !self.counters.fail_score_reads.load(Ordering::Acquire),
+                    "injected score read failure"
+                );
                 if after == 0 {
                     self.counters.full_loads.fetch_add(1, Ordering::Relaxed);
                 }
@@ -396,43 +400,65 @@ impl<D: Engine> Worker<D> {
             return Ok(());
         }
         let mut high = self.cursor;
-        let mut policy = false;
-        let mut dirty = BTreeSet::new();
-        let mut scores = BTreeMap::<MapId, bool>::new();
-        // Keep the published view intact on a partial/transient read.
+        let policy = changes.iter().any(|&(scope, _, _)| scope == POLICY);
+        let mut global = Revisions::access(policy);
+        let mut scoped = BTreeMap::<MapId, Revisions>::new();
         let mut next = (*self.view).clone();
-        for (scope, key, epoch) in changes {
-            high = high.max(epoch);
-            let map = MapId(key);
-            match scope {
-                SCORES | RESET => *scores.entry(map).or_default() |= scope == RESET,
-                RULES => {
-                    if self.active(map) {
-                        self.load(&mut next, Refresh::Rules(map))?;
-                        dirty.insert(map);
-                    }
-                }
-                RENAME => self.load(&mut next, Refresh::Name(AccountId(key)))?,
-                CATALOG => self.load(&mut next, Refresh::Catalog)?,
-                POLICY => {
-                    self.load(&mut next, Refresh::Policy)?;
-                    policy = true;
-                }
-                _ => bail!("unknown publication scope"),
-            }
+        if policy {
+            self.load(&mut next, Refresh::Policy)?;
         }
-        for (map, reset) in scores {
-            if !self.active(map) {
-                self.load(&mut next, Refresh::Completed(Some(map)))?;
-                continue;
+        // Never expose partial scores or course edits. An independent
+        // committed sanction must still take effect if a read below fails.
+        let result = (|| -> Result<()> {
+            let mut scores = BTreeMap::<MapId, bool>::new();
+            for (scope, key, epoch) in changes {
+                high = high.max(epoch);
+                let map = MapId(key);
+                match scope {
+                    SCORES | RESET => *scores.entry(map).or_default() |= scope == RESET,
+                    RULES if self.active(map) => {
+                        self.load(&mut next, Refresh::Rules(map))?;
+                        let r = scoped.entry(map).or_default();
+                        r.course = next.zones.get(&map) != self.view.zones.get(&map);
+                        r.tier = next.tier.get(&map) != self.view.tier.get(&map);
+                    }
+                    RENAME => {
+                        let id = AccountId(key);
+                        self.load(&mut next, Refresh::Name(id))?;
+                        global.rename(id);
+                    }
+                    CATALOG => self.load(&mut next, Refresh::Catalog)?,
+                    POLICY | RULES => {}
+                    _ => bail!("unknown publication scope"),
+                }
             }
-            if reset {
-                next.clear_scores(map);
-                next.clear_completed(Some(map));
+            for (map, reset) in scores {
+                if !self.active(map) {
+                    self.load(&mut next, Refresh::Completed(Some(map)))?;
+                    continue;
+                }
+                if reset {
+                    scoped.entry(map).or_default().reset = true;
+                    next.clear_scores(map);
+                    next.clear_completed(Some(map));
+                }
+                let after = next.through.get(&map).copied().unwrap_or_default();
+                self.load(&mut next, Refresh::Scores(map, after))?;
             }
-            let after = next.through.get(&map).copied().unwrap_or_default();
-            self.load(&mut next, Refresh::Scores(map, after))?;
-            dirty.insert(map);
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if policy && next.access != self.view.access {
+                Arc::make_mut(&mut self.view).access = next.access;
+                for w in self.worlds.values() {
+                    publish(&w.output, &self.view, true);
+                }
+            }
+            // Leave the cursor behind for a complete retry.
+            return Err(e);
+        }
+        for b in next.pending_boards() {
+            scoped.entry(b.map).or_default().score(b);
         }
         next.epoch = high;
         next.indexed();
@@ -441,12 +467,7 @@ impl<D: Engine> Worker<D> {
             let done = ack
                 .filter(|&(target, _)| target == wid)
                 .map_or(0, |(_, s)| s);
-            publish_ack(
-                &w.output,
-                &self.view,
-                policy || dirty.contains(&w.map),
-                done,
-            );
+            publish_ack(&w.output, &self.view, &global, scoped.get(&w.map), done);
         }
         // Advance only after every subscription has a usable snapshot.
         self.cursor = high;

@@ -116,3 +116,11 @@ pub struct GhostStatus {
     /// recordings use zero to request a view trace on the client.
     pub eye: u16,
 }
+
+/// A private, unranked replay copy. The trial never lends the optional
+/// viewer its recorder, storage ticket or the proof destined for the writer.
+pub(super) struct FinishTape {
+    pub run: carve_db::Run,
+    pub splits: Vec<carve_db::Split>,
+    pub ghost: std::sync::Arc<[u8]>,
+}

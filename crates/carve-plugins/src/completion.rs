@@ -91,25 +91,25 @@ pub(super) fn gain(launch: Option<(u32, u32)>, rank: (u32, u32)) -> Option<i32> 
 
 impl Runner {
     pub fn completion(&self) -> Option<Completion> {
-        self.results.latest
+        self.standing.results.latest
     }
     pub fn in_start(&self) -> bool {
-        self.timer.in_start
+        self.core.timer.in_start
     }
     pub fn in_end(&self) -> bool {
-        self.timer.in_end
+        self.core.timer.in_end
     }
     pub fn practice_crossings(&self) -> u64 {
-        self.timer.practice_crossings
+        self.core.timer.practice_crossings
     }
     pub(super) fn clear_result(&mut self) {
-        self.results.clear();
-        self.pending_finish = None;
+        self.standing.results.clear();
+        self.core.pending_finish = None;
     }
     pub(super) fn complete(&mut self, run: Run) {
-        self.pending_finish = None;
-        self.results.set(Completion {
-            clock: self.clock,
+        self.core.pending_finish = None;
+        self.standing.results.set(Completion {
+            clock: self.core.clock,
             elapsed_ns: Some(run.elapsed_ns),
             track: run.board.track,
             stage: run.board.stage,
@@ -118,29 +118,29 @@ impl Runner {
             jumps: run.jumps,
             strafes: run.strafes,
             sync: run.sync,
-            pr_ns: self.pr_ns,
-            wr_ns: self.wr_ns,
-            launch_rank: self.launch_rank,
-            rank: self.card.rank,
+            pr_ns: self.standing.pr_ns,
+            wr_ns: self.wr_ns(),
+            launch_rank: self.standing.launch_rank,
+            rank: self.standing.card.rank,
             ..Default::default()
         });
     }
 
     pub(super) fn practice_finish(&mut self, elapsed_ns: Option<u64>, stats: Stats) {
-        self.timer_tone = None;
-        self.results.set(Completion {
+        self.core.timer_tone = None;
+        self.standing.results.set(Completion {
             practice: true,
-            clock: self.clock,
+            clock: self.core.clock,
             elapsed_ns,
-            track: self.board.track,
-            stage: self.board.stage,
-            style: self.board.style,
+            track: self.core.board.track,
+            stage: self.core.board.stage,
+            style: self.core.board.style,
             speed: (self.player.speed() * 100.).round() as u32,
             jumps: stats.jumps,
             strafes: stats.strafes,
             sync: stats.sync(),
-            pr_ns: elapsed_ns.and(self.pr_ns),
-            wr_ns: elapsed_ns.and(self.wr_ns),
+            pr_ns: elapsed_ns.and(self.standing.pr_ns),
+            wr_ns: elapsed_ns.and(self.wr_ns()),
             ..Default::default()
         });
     }

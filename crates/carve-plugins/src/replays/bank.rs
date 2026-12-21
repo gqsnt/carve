@@ -42,40 +42,33 @@ impl GhostBot {
     }
 }
 
-impl Runner {
+impl ReplayBank {
+    pub(crate) fn active(&self) -> bool {
+        self.pending_replay.is_some()
+            || self.watching.is_some()
+            || self.personal.finish_buffer.is_some()
+            || self.ghosts.iter().any(Option::is_some)
+    }
+
     pub(crate) fn tools_changed(&mut self) {
         self.tools_epoch = self.tools_epoch.wrapping_add(1).max(1);
     }
 
-    pub fn tools_revision(&self) -> (u32, Option<(u8, u64)>) {
-        (self.tools_epoch, self.finish_buffer())
-    }
-
-    pub(crate) fn finished_replay(&mut self, tape: ReplayLoad, map: &str) {
-        let Some(run) = tape.personal_run() else {
-            return;
-        };
+    pub(crate) fn finished_replay(&mut self, tape: ReplayLoad, clock: u64) {
         self.personal.finish_buffer = Some(Finish {
             tape,
-            tick: self.clock,
+            tick: clock,
             #[cfg(not(target_arch = "wasm32"))]
             since: std::time::Instant::now(),
         });
         self.tools_changed();
-        self.notify(
-            Tone::Plain,
-            format_args!(
-                "Finished {map} in {} · !ghost within 30s to save (s1–s3)",
-                Time(run.elapsed_ns)
-            ),
-        );
     }
-    pub fn finish_buffer(&self) -> Option<(u8, u64)> {
-        self.personal.finish_buffer.as_ref()?.remaining(self.clock)
+    pub fn finish_buffer(&self, clock: u64) -> Option<(u8, u64)> {
+        self.personal.finish_buffer.as_ref()?.remaining(clock)
     }
 
-    pub(super) fn expire_buffer(&mut self) {
-        if self.personal.finish_buffer.is_some() && self.finish_buffer().is_none() {
+    pub(crate) fn expire_buffer(&mut self, clock: u64) {
+        if self.personal.finish_buffer.is_some() && self.finish_buffer(clock).is_none() {
             self.personal.finish_buffer = None;
         }
     }
@@ -93,44 +86,6 @@ impl Runner {
             .get(usize::from(n).wrapping_sub(1))
             .and_then(Clone::clone)
             .context("Empty personal slot")
-    }
-
-    pub(super) fn personal_command(&mut self, save: bool, slot: &str) -> Result<()> {
-        let Some(target @ ReplayTarget::Saved(n)) = ReplayTarget::parse(slot) else {
-            bail!("Choose s1, s2 or s3")
-        };
-        self.expire_buffer();
-        let dst = &mut self.personal.slots[usize::from(n - 1)];
-        if save {
-            ensure!(dst.is_none(), "Clear {target} before saving");
-            let finish = self
-                .personal
-                .finish_buffer
-                .take()
-                .context("No finish within 30s")?;
-            *dst = Some(finish.tape);
-            self.notice(format_args!("Saved ghost in {target}"));
-        } else {
-            ensure!(dst.take().is_some(), "Empty personal slot");
-            if self
-                .pending_replay
-                .as_ref()
-                .is_some_and(|p| p.jobs.iter().flatten().any(|j| j.target == target))
-            {
-                self.pending_replay = None;
-            }
-            if self
-                .watching
-                .and_then(|i| self.ghosts[i].as_ref())
-                .is_some_and(|b| b.target == target)
-            {
-                self.back();
-            }
-            self.remove_target(target);
-            self.notice(format_args!("Cleared {target}"));
-        }
-        self.tools_changed();
-        Ok(())
     }
 
     /// The logical comparison keeps its index even when its wire pose is
@@ -185,30 +140,6 @@ impl Runner {
         removed
     }
 
-    pub fn race_archive(&mut self, mut bot: GhostBot) -> Result<()> {
-        let preferred = usize::from(bot.target != ReplayTarget::Wr);
-        let slot = std::iter::once(preferred)
-            .chain(0..COMPARISONS)
-            .find(|&i| self.comparison(i).is_none())
-            .context("6 / 6 active — remove a ghost first")?;
-        bot.preview = None;
-        bot.playback = None;
-        let dt = bot.record.run.rate.interval().as_nanos() as u64;
-        bot.started = if self.phase() == Phase::Running {
-            self.clock.saturating_sub(self.timer.main.elapsed / dt)
-        } else {
-            self.clock
-        };
-        if let Some(p) = self.playback() {
-            bot.follow(p.tick, true)?;
-        } else {
-            bot.advance(self.clock, self.phase())?;
-        }
-        *self.comparison_mut(slot) = Some(bot);
-        self.tools_changed();
-        Ok(())
-    }
-
     pub(super) fn take_viewer(&mut self) -> Option<GhostBot> {
         let slot = self.watching.take()?;
         let bot = std::mem::replace(&mut self.ghosts[slot], self.displaced.take());
@@ -233,27 +164,100 @@ impl Runner {
         }
         Ok(())
     }
+}
 
-    pub fn watch_archive(&mut self, bot: GhostBot) {
-        self.watch_archive_at(bot, false)
+impl Session<'_> {
+    pub(super) fn personal_command(&mut self, save: bool, slot: &str) -> Result<()> {
+        let Some(target @ ReplayTarget::Saved(n)) = ReplayTarget::parse(slot) else {
+            bail!("Choose s1, s2 or s3")
+        };
+        self.bank.expire_buffer(self.clock);
+        let dst = &mut self.bank.personal.slots[usize::from(n - 1)];
+        if save {
+            ensure!(dst.is_none(), "Clear {target} before saving");
+            let finish = self
+                .bank
+                .personal
+                .finish_buffer
+                .take()
+                .context("No finish within 30s")?;
+            *dst = Some(finish.tape);
+            self.feedback
+                .notice(format_args!("Saved ghost in {target}"));
+        } else {
+            ensure!(dst.take().is_some(), "Empty personal slot");
+            if self
+                .bank
+                .pending_replay
+                .as_ref()
+                .is_some_and(|p| p.jobs.iter().flatten().any(|j| j.target == target))
+            {
+                self.bank.pending_replay = None;
+            }
+            if self
+                .bank
+                .watching
+                .and_then(|i| self.bank.ghosts[i].as_ref())
+                .is_some_and(|b| b.target == target)
+            {
+                self.back();
+            }
+            self.bank.remove_target(target);
+            self.feedback.notice(format_args!("Cleared {target}"));
+        }
+        self.bank.tools_changed();
+        Ok(())
     }
+
+    pub fn race_archive(&mut self, mut bot: GhostBot) -> Result<()> {
+        let preferred = usize::from(bot.target != ReplayTarget::Wr);
+        let slot = std::iter::once(preferred)
+            .chain(0..COMPARISONS)
+            .find(|&i| self.bank.comparison(i).is_none())
+            .context("6 / 6 active — remove a ghost first")?;
+        bot.preview = None;
+        bot.playback = None;
+        let dt = bot.record.run.rate.interval().as_nanos() as u64;
+        bot.started = if self.phase == Phase::Running {
+            self.clock.saturating_sub(self.elapsed / dt)
+        } else {
+            self.clock
+        };
+        if let Some(p) = self.bank.playback() {
+            bot.follow(p.tick, true)?;
+        } else {
+            bot.advance(self.clock, self.phase)?;
+        }
+        *self.bank.comparison_mut(slot) = Some(bot);
+        self.bank.tools_changed();
+        Ok(())
+    }
+
     pub fn watch_archive_at(&mut self, mut bot: GhostBot, paused: bool) {
         if let Some(p) = bot.playback.as_mut() {
             p.paused = paused;
         }
-        self.watch_live();
-        self.notice(format_args!(
+        self.watch();
+        self.feedback.notice(format_args!(
             "Watching replay  •  {}  •  !spec to leave",
             bot.record.name
         ));
-        self.install_viewer(bot);
-        if let Err(e) = self.follow_replay(true) {
-            self.notice(format_args!("Comparison unavailable • {e}"));
+        self.bank.install_viewer(bot);
+        self.align_comparisons();
+    }
+
+    pub(super) fn align_comparisons(&mut self) {
+        if let Err(e) = self.bank.follow_replay(true) {
+            self.feedback
+                .notice(format_args!("Comparison unavailable • {e}"));
         }
     }
 
     pub(super) fn inspect(&mut self, index: usize) -> Result<()> {
-        let source = self.comparison(index).context("Empty comparison slot")?;
+        let source = self
+            .bank
+            .comparison(index)
+            .context("Empty comparison slot")?;
         let mut bot = source
             .source
             .as_ref()

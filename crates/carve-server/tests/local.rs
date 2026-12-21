@@ -102,7 +102,7 @@ fn independently_routed_chat_practice_names_and_reuse() -> Result<()> {
             s.session(id)
                 .unwrap()
                 .runner
-                .notice
+                .latest_notice()
                 .text
                 .contains("bob  ›  hello")
         );
@@ -193,7 +193,7 @@ fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
     let second = s.view(b, 0).context("other")?;
     assert_eq!(first.hud.phase, Phase::Finished);
     assert_eq!(second.hud.wr_ns, first.hud.pr_ns);
-    let announcement = s.session(b).context("observer")?.runner.notice;
+    let announcement = s.session(b).context("observer")?.runner.latest_notice();
     assert!(announcement.text.contains("Ace") && announcement.text.contains("New WR"));
     for t in 1..=90 {
         let mut batch = [None; DEFAULT_CAPACITY];
@@ -215,7 +215,7 @@ fn connected_runners_receive_finishes_and_active_board_splits() -> Result<()> {
 fn notice_history_is_bounded_and_serials_wrap() -> Result<()> {
     let mut local = Local::new(server()?, "audience")?;
     let slot = local.server.session_mut(local.id()).context("slot")?;
-    slot.runner.notice.serial = u32::MAX - 30;
+    slot.runner.seed_notice_serial(u32::MAX - 30);
     for i in 1..=50 {
         slot.runner.notice(format_args!("{i}"));
     }
@@ -226,7 +226,7 @@ fn notice_history_is_bounded_and_serials_wrap() -> Result<()> {
         last = Some(line.id);
     }
     assert_eq!(last, Some(19));
-    assert!(slot.runner.history_evicted >= 18);
+    assert!(slot.runner.history_evicted() >= 18);
     assert!(slot.notice_after(last).is_none());
     Ok(())
 }
@@ -415,7 +415,7 @@ fn committed_world_records_survive_restart_disconnect_and_shutdown() -> Result<(
                     ));
                     assert!(
                         s.session(watcher)
-                            .map(|s| &s.runner.notice)
+                            .map(|s| s.runner.latest_notice())
                             .is_some_and(|v| v.text.contains("New WR"))
                     );
                 }
@@ -633,13 +633,13 @@ fn signed_roles_invalidation_zone_and_thirty_second_report() -> Result<()> {
     };
     s.command(admin, "!delwr invalid time")?;
     wait(&mut s, &mut |s| {
-        Ok(s.session(runner).context("player")?.runner.wr_ns == Some(1_200_000_000))
+        Ok(s.session(runner).context("player")?.runner.wr_ns() == Some(1_200_000_000))
     })?;
     let r = s.host.storage().rank(board, AccountId(5))?;
     assert_eq!(r.personal.map(|(rank, pb)| (rank, pb.id)), Some((2, legit)));
     s.command(owner, &format!("!invalidate {} second review", world.0))?;
     wait(&mut s, &mut |s| {
-        Ok(s.session(runner).context("player")?.runner.wr_ns == Some(1_300_000_000))
+        Ok(s.session(runner).context("player")?.runner.wr_ns() == Some(1_300_000_000))
     })?;
     assert_eq!(
         s.host
@@ -875,7 +875,7 @@ fn live_watch_notice_uses_the_session_command() -> Result<()> {
     let viewer = server.session(viewer).context("viewer")?;
     assert_eq!(viewer.target().context("live")?.session, session);
     assert_eq!(
-        viewer.runner.notice.text.as_str(),
+        viewer.runner.latest_notice().text.as_str(),
         format!("Live  •  {command}  Ace  •  !spec to return")
     );
     Ok(())

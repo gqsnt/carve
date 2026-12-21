@@ -149,7 +149,7 @@ impl Session {
         }
         self.chat
             .context
-            .push_back((self.runner.notice.serial, *msg));
+            .push_back((self.runner.latest_notice().serial, *msg));
     }
     pub(crate) fn channel_notice(&mut self, channel: u8, tone: carve_plugins::Tone, text: &str) {
         if self.chat.sub_mask & bit(channel) != 0 {

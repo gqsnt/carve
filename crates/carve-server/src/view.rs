@@ -298,7 +298,7 @@ impl World {
     pub fn view(&self, id: usize, queued: u8) -> Option<View> {
         let s = self.session(id)?;
         let r = &s.runner;
-        let ghosts = std::array::from_fn(|i| r.ghosts[i].as_ref().map(replay_avatar));
+        let ghosts = std::array::from_fn(|i| r.ghosts()[i].as_ref().map(replay_avatar));
         let mut view = View {
             tick: s.last_tick,
             focus: None,
@@ -309,7 +309,7 @@ impl World {
                 cin: p.cin,
             }),
             world_epoch: self.world_epoch,
-            timer_tone: r.timer_tone.and_then(|(clock, tone)| {
+            timer_tone: r.timer_tone().and_then(|(clock, tone)| {
                 let age = r.clock().wrapping_sub(clock);
                 (age < 256).then_some((s.last_tick.wrapping_sub(age as u32), timer_tone(tone)))
             }),
@@ -349,7 +349,7 @@ impl World {
         v.hud = hud;
         v.widgets = target.widget_values();
         v.ghosts = [Some(Avatar::player(&r.player, target.epoch)), None];
-        v.timer_tone = r.timer_tone.and_then(|(clock, tone)| {
+        v.timer_tone = r.timer_tone().and_then(|(clock, tone)| {
             let age = r.clock().wrapping_sub(clock);
             (age < 256).then_some((v.tick.wrapping_sub(age as u32), timer_tone(tone)))
         });

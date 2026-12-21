@@ -451,7 +451,7 @@ fn volatile_archive_pin_survives_a_new_pr_and_invalid_bookmark_falls_back_to_wr(
     assert!(wr.run.elapsed_ns < old.run.elapsed_ns);
     let watch = &server.session(viewer).context("viewer")?.runner;
     assert_eq!(
-        watch.ghosts[1].as_ref().context("pinned")?.record.id,
+        watch.ghosts()[1].as_ref().context("pinned")?.record.id,
         old.id
     );
     assert_eq!(watch.playback().context("paused")?.tick, 1);
@@ -463,7 +463,7 @@ fn volatile_archive_pin_survives_a_new_pr_and_invalid_bookmark_falls_back_to_wr(
         let watch = &server.session(viewer).context("viewer")?.runner;
         if let Some(view) = watch.playback() {
             assert_eq!(view.tick, 0);
-            assert_eq!(watch.ghosts[0].as_ref().context("WR")?.record.id, wr.id);
+            assert_eq!(watch.ghosts()[0].as_ref().context("WR")?.record.id, wr.id);
             return Ok(());
         }
         let view_epoch = watch.view_epoch;
@@ -480,7 +480,7 @@ fn volatile_archive_pin_survives_a_new_pr_and_invalid_bookmark_falls_back_to_wr(
         let watch = &server.session(viewer).context("viewer")?.runner;
         if let Some(view) = watch.playback() {
             assert_eq!(view.tick, 0);
-            assert_eq!(watch.ghosts[0].as_ref().context("WR")?.record.id, wr.id);
+            assert_eq!(watch.ghosts()[0].as_ref().context("WR")?.record.id, wr.id);
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(2));

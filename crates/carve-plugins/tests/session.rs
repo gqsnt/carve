@@ -4,7 +4,7 @@ use carve_bsp::{
     collision::{CollisionBuilder, EPSILON, Level, SOLID, TRIGGER},
 };
 use carve_db::{AdminPort, Board, BoardReader, MediaReader, Sqlite, Zone, ZoneKind};
-use carve_plugins::{Command, Event, Host, Phase, Plugin, Runner, Services, Time};
+use carve_plugins::{Effects, Event, Hook, Host, ObserverFacts, Phase, Plugin, Runner, Time};
 use carve_sim::{
     Bounds, MoveMode, Physics, Style, UserCmd, Vec3, buttons,
     game::{Map, Pose},
@@ -147,7 +147,7 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
             "crossing includes fractional tick"
         );
         assert_eq!((fin.stage, fin.stages), (2, 2));
-        assert!(r.notice.text.contains("New WR"));
+        assert!(r.latest_notice().text.contains("New WR"));
         let card = r.completion().context("main completion")?;
         assert_eq!(
             card.serial, 1,
@@ -172,17 +172,17 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
         assert_eq!(a.run.elapsed_ns, splits[1].elapsed_ns);
         h.command(&map, &mut r, "!b")?;
         assert_eq!(r.track(), 1);
-        assert_eq!(r.pr_ns, None);
+        assert_eq!(r.pr_ns(), None);
         step(&mut h, &map, &mut r, 100)?;
         assert_eq!(r.hud_facts().phase, Phase::Finished);
-        assert!(r.pr_ns.is_some());
+        assert!(r.pr_ns().is_some());
         h.command(&map, &mut r, "!m")?;
-        assert_eq!(r.pr_ns, Some(fin.elapsed_ns));
+        assert_eq!(r.pr_ns(), Some(fin.elapsed_ns));
         h.command(&map, &mut r, "!style scroll")?;
         assert_eq!(r.board().style, Style::Scroll);
-        assert_eq!((r.wr_ns, r.pr_ns), (None, None));
+        assert_eq!((r.wr_ns(), r.pr_ns()), (None, None));
         h.command(&map, &mut r, "!style auto")?;
-        assert_eq!(r.wr_ns, Some(fin.elapsed_ns));
+        assert_eq!(r.wr_ns(), Some(fin.elapsed_ns));
         fin.elapsed_ns
     };
     {
@@ -195,33 +195,35 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
             0,
         )?;
         let mut r = h.join(&map, "sam", false)?;
-        assert_eq!((r.pr_ns, r.wr_ns), (Some(time), Some(time)));
+        assert_eq!((r.pr_ns(), r.wr_ns()), (Some(time), Some(time)));
         for cmd in ["!wr", "/PR", "sm_pr", "!wr 2"] {
             h.command(&map, &mut r, cmd)?;
-            assert!(r.notice.text.contains("sam"));
+            assert!(r.latest_notice().text.contains("sam"));
         }
         h.command(&map, &mut r, "!mapsleft")?;
-        assert!(r.notice.text.contains("2 / 3") && r.notice.text.contains("surf_two"));
+        assert!(
+            r.latest_notice().text.contains("2 / 3") && r.latest_notice().text.contains("surf_two")
+        );
         h.command(&map, &mut r, "!ghost both")?;
-        for ghost in r.ghosts.iter().flatten() {
+        for ghost in r.ghosts().iter().flatten() {
             assert_eq!(ghost.pose.position.x, 48.);
         }
         let info = allocation_counter::measure(|| step(&mut h, &map, &mut r, 80).unwrap());
         assert_eq!(info.count_total, 0);
-        assert_eq!(r.ghosts.iter().flatten().count(), 2);
-        for ghost in r.ghosts.iter().flatten() {
+        assert_eq!(r.ghosts().iter().flatten().count(), 2);
+        for ghost in r.ghosts().iter().flatten() {
             assert!((ghost.pose.position.x - r.player.position.x).abs() < 0.01);
         }
         step(&mut h, &map, &mut r, 190)?;
-        for ghost in r.ghosts.iter().flatten() {
+        for ghost in r.ghosts().iter().flatten() {
             assert_eq!(ghost.pose.position.x, 533.);
         }
-        assert!(r.notice.text.contains("Finish"));
-        let epoch = r.ghosts[1].as_ref().context("missing PR")?.cut;
+        assert!(r.latest_notice().text.contains("Finish"));
+        let epoch = r.ghosts()[1].as_ref().context("missing PR")?.cut;
         h.command(&map, &mut r, "!r")?;
         step(&mut h, &map, &mut r, 1)?;
         assert_eq!(
-            r.ghosts[1]
+            r.ghosts()[1]
                 .as_ref()
                 .context("missing ghost")?
                 .pose
@@ -230,21 +232,21 @@ fn ranked_main_stage_bonus_styles_and_bots_across_wal_reopen() -> Result<()> {
             48.
         );
         assert_eq!(
-            r.ghosts[1].as_ref().context("missing PR")?.cut,
+            r.ghosts()[1].as_ref().context("missing PR")?.cut,
             epoch.wrapping_add(1)
         );
         step(&mut h, &map, &mut r, 2)?;
         assert_eq!(
-            r.ghosts[1].as_ref().context("missing PR")?.cut,
+            r.ghosts()[1].as_ref().context("missing PR")?.cut,
             epoch.wrapping_add(1)
         );
         h.command(&map, &mut r, "!bot off")?;
-        assert!(r.ghosts.iter().all(Option::is_none));
+        assert!(r.ghosts().iter().all(Option::is_none));
         let mut other = h.join(&map, "lee", false)?;
-        assert_eq!((other.wr_ns, other.pr_ns), (Some(time), None));
+        assert_eq!((other.wr_ns(), other.pr_ns()), (Some(time), None));
         h.command(&map, &mut other, "!ghost wr")?;
         assert!(h.command(&map, &mut other, "!ghost pr").is_err());
-        assert!(other.ghosts[0].is_some());
+        assert!(other.ghosts()[0].is_some());
     }
     {
         let db = Sqlite::open(&file)?;
@@ -288,7 +290,10 @@ fn checkpoints_require_explicit_deletion_at_capacity() -> Result<()> {
     h.command(&m, &mut r, "!tele 1")?;
     assert_eq!((r.player, &r.io), (saved[0].0, &saved[0].1));
     h.command(&m, &mut r, "!delsave 7")?;
-    assert_eq!(r.notice.text.as_str(), "Deleted location 7 (14/15)");
+    assert_eq!(
+        r.latest_notice().text.as_str(),
+        "Deleted location 7 (14/15)"
+    );
     h.command(&m, &mut r, "!tele 7")?;
     assert_eq!(r.player, saved[7].0);
     h.command(&m, &mut r, "!save")?;
@@ -417,17 +422,20 @@ impl Plugin for Events {
     fn commands(&self) -> &'static [&'static str] {
         &["example"]
     }
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
-        r.notice(format_args!(
-            "{} on {} course(s)",
-            cmd.args,
-            s.courses().tracks.len()
-        ));
-        Ok(())
-    }
-    fn on_event(&mut self, _: &mut Services<'_>, _: &mut Runner, e: Event) -> Result<()> {
-        if matches!(e, Event::Complete(..)) {
-            self.0.fetch_add(1, Ordering::Relaxed);
+    fn observe(
+        &mut self,
+        r: ObserverFacts<'_>,
+        hook: Hook<'_>,
+        effects: &mut Effects,
+    ) -> Result<()> {
+        match hook {
+            Hook::Command(cmd) => {
+                effects.notice(format_args!("{} on {} course(s)", cmd.args, r.courses))?
+            }
+            Hook::Event(Event::Complete(..)) => {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -442,9 +450,119 @@ fn typed_extension_hooks_and_unique_registration() -> Result<()> {
     h.register(Events(count.clone()))?;
     assert!(h.register(Events(count.clone())).is_err());
     h.command(&map, &mut r, "!example hello")?;
-    assert_eq!(r.notice.text.as_str(), "hello on 2 course(s)");
+    assert_eq!(r.latest_notice().text.as_str(), "hello on 2 course(s)");
     step(&mut h, &map, &mut r, 260)?;
     assert_eq!(count.load(Ordering::Relaxed), 3);
+    Ok(())
+}
+
+#[test]
+fn observer_error_panic_and_overflow_cannot_interrupt_same_tick_split_and_finish() -> Result<()> {
+    use ZoneKind::*;
+    use carve_plugins::{AudioCue, ObserverFailures, TimerEdge};
+    enum Fault {
+        Error,
+        Overflow,
+        Panic,
+    }
+    impl Plugin for Fault {
+        fn observe(
+            &mut self,
+            _: ObserverFacts<'_>,
+            hook: Hook<'_>,
+            effects: &mut Effects,
+        ) -> Result<()> {
+            if matches!(hook, Hook::Event(Event::Split(_))) {
+                effects.notice(format_args!("partial reply"))?;
+                match self {
+                    Self::Error => anyhow::bail!("fixture failure"),
+                    Self::Overflow => {
+                        for _ in 0..8 {
+                            let _ = effects.notice(format_args!("extra reply"));
+                        }
+                    }
+                    Self::Panic => panic!("fixture panic"),
+                }
+            }
+            Ok(())
+        }
+    }
+    #[derive(Default)]
+    struct Edges {
+        split: AtomicUsize,
+        finish: AtomicUsize,
+        cue: AtomicUsize,
+    }
+    struct Probe(Arc<Edges>);
+    impl Plugin for Probe {
+        fn observe(&mut self, r: ObserverFacts<'_>, hook: Hook<'_>, _: &mut Effects) -> Result<()> {
+            let at = r.clock as usize;
+            match hook {
+                Hook::Event(Event::Split(_)) => self.0.split.store(at, Ordering::Relaxed),
+                Hook::Event(Event::Complete(..)) => self.0.finish.store(at, Ordering::Relaxed),
+                Hook::Audio(AudioCue::WorldRecord) => self.0.cue.store(at, Ordering::Relaxed),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-data")
+        .join(format!(
+            "observer-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    std::fs::create_dir_all(&path)?;
+    let file = path.join("trial.db");
+    let map = map()?;
+    let mut db = Sqlite::open(&file)?;
+    let id = db.map("test", 42)?;
+    db.replace_zones(
+        id,
+        &[
+            zone(0, Start, 0, 0.),
+            zone(0, Checkpoint, 1, 139.99),
+            zone(0, Finish, 0, 140.),
+        ],
+    )?;
+    let mut h = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
+    for fault in [Fault::Error, Fault::Overflow, Fault::Panic] {
+        h.register(fault)?;
+    }
+    let observed = Arc::<Edges>::default();
+    h.register(Probe(observed.clone()))?;
+    let mut r = h.join(&map, "Edge", false)?;
+    step(&mut h, &map, &mut r, 100)?;
+    let finish = observed.finish.load(Ordering::Relaxed);
+    assert!(finish > 0);
+    assert_eq!(finish, observed.split.load(Ordering::Relaxed));
+    assert_eq!(finish, observed.cue.load(Ordering::Relaxed));
+    assert_eq!(
+        r.timer_tone(),
+        Some((finish as u64, TimerEdge::WorldRecord))
+    );
+    assert_eq!(r.phase(), Phase::Finished);
+    assert_eq!(
+        h.observer_failures(),
+        ObserverFailures {
+            errors: 1,
+            overflows: 1,
+            panics: 1
+        }
+    );
+    assert!(r.notices().all(|n| !n.text.contains("reply")));
+    let best = h.boards().best(r.board(), None)?.context("WR")?;
+    assert_eq!(
+        r.completion().context("finish")?.elapsed_ns,
+        Some(best.run.elapsed_ns)
+    );
+    drop(h);
+    let (run, splits, inputs) = Sqlite::open(&file)?.stored_inputs(best.id)?;
+    let proof = carve_plugins::cin::verify(&map, &inputs)?;
+    assert_eq!(proof.run, run);
+    assert_eq!(proof.splits, splits);
+    std::fs::remove_dir_all(path)?;
     Ok(())
 }
 
@@ -475,7 +593,7 @@ fn thin_gate_is_seen_between_endpoints_but_teleport_does_not_skip_it() -> Result
     assert!(r.hud_facts().split_ns > 0);
     step(&mut h, &m, &mut r, 1)?;
     assert_eq!(r.hud_facts().phase, Phase::Finished);
-    let time = r.pr_ns.context("timing")?;
+    let time = r.pr_ns().context("timing")?;
     assert!((6_600_000..6_800_000).contains(&time));
 
     let mut b = CollisionBuilder::default();
@@ -506,7 +624,7 @@ fn thin_gate_is_seen_between_endpoints_but_teleport_does_not_skip_it() -> Result
     let result = h.step(&t, &mut r, UserCmd::default())?;
     assert!(result.teleported);
     assert_eq!(r.hud_facts().phase, Phase::Invalid);
-    assert_eq!(r.pr_ns, None);
+    assert_eq!(r.pr_ns(), None);
     Ok(())
 }
 
@@ -550,18 +668,20 @@ fn vote_uses_active_unique_voters_catalog_and_cycle_order() -> Result<()> {
         assert!(h.command(&m, &mut a, line).is_err());
     }
     h.command(&m, &mut a, "sm_maps surf")?;
-    assert!(a.notice.text.contains("surf_blue") && !a.notice.text.contains("bhop"));
+    assert!(
+        a.latest_notice().text.contains("surf_blue") && !a.latest_notice().text.contains("bhop")
+    );
     h.command(&m, &mut b, "!nominate blue")?;
     h.command(&m, &mut a, "!nominate green")?;
     h.command(&m, &mut a, "!nextmap")?;
-    assert!(a.notice.text.contains("surf_green"));
+    assert!(a.latest_notice().text.contains("surf_green"));
     h.command(&m, &mut a, "!nom blue")?;
     h.leave(&m, &c);
     h.command(&m, &mut a, "say !rtv")
         .expect_err("say is routed by the server");
     for line in ["sm_rtv", "!rtv", "/rockthevote"] {
         h.command(&m, &mut a, line)?;
-        assert!(a.notice.text.contains("1/2"));
+        assert!(a.latest_notice().text.contains("1/2"));
         assert_eq!(h.take_change(), None);
     }
     h.command(&m, &mut b, "!rtv")?;
@@ -592,7 +712,7 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
     h.command(&m, &mut a, "sm_hide")?;
     assert!(a.hud_facts().hidden);
     h.command(&m, &mut a, "!mapinfo")?;
-    assert!(a.notice.text.contains("bhop") && a.notice.text.contains("100 Hz"));
+    assert!(a.latest_notice().text.contains("bhop") && a.latest_notice().text.contains("100 Hz"));
     assert!(h.command(&m, &mut a, "!widget ticks 1").is_err());
     for _ in 0..10 {
         h.command(&m, &mut a, "!r")?;
@@ -637,12 +757,12 @@ fn modules_control_commands_capture_and_mode_hooks() -> Result<()> {
         .id;
     assert!(h.storage().replay(id).is_err());
     h.command(&m, &mut a, "sm_wrs 1")?;
-    assert!(a.notice.text.contains("Lee"));
+    assert!(a.latest_notice().text.contains("Lee"));
     h.command(&m, &mut a, "!b")?;
     step(&mut h, &m, &mut a, 90)?;
     h.command(&m, &mut a, "!m")?;
     h.command(&m, &mut a, "!wrb 1")?;
-    assert!(a.notice.text.contains("Lee"));
+    assert!(a.latest_notice().text.contains("Lee"));
     Ok(())
 }
 
@@ -662,7 +782,7 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
     assert_eq!(note.except, Some(first.id));
     let mut second = h.join(&m, "Jon", false)?;
     h.command(&m, &mut second, "!rank")?;
-    assert!(second.notice.text.contains("Unranked"));
+    assert!(second.latest_notice().text.contains("Unranked"));
     let walk = UserCmd {
         forward: 180.,
         buttons: buttons::FORWARD,
@@ -685,9 +805,12 @@ fn signed_checkpoint_and_finish_deltas_and_board_commands() -> Result<()> {
     assert_eq!(outcome.gate, Gate::Finish);
     assert_eq!(outcome.world.context("wr comparison")?.speed, Some(-8000));
     h.command(&m, &mut second, "sm_rank")?;
-    assert!(second.notice.text.contains("#2/2"));
+    assert!(second.latest_notice().text.contains("#2/2"));
     h.command(&m, &mut second, "!top")?;
-    assert!(second.notice.text.contains("#1 Mira") && second.notice.text.contains("#2 Jon"));
+    assert!(
+        second.latest_notice().text.contains("#1 Mira")
+            && second.latest_notice().text.contains("#2 Jon")
+    );
     h.command(&m, &mut second, "!r")?;
     assert!(second.hud_facts().comparison.is_none());
     let info = allocation_counter::measure(|| step(&mut h, &m, &mut second, 58).unwrap());
@@ -741,7 +864,7 @@ fn spectating_a_bot_holds_player_io_and_restarts_safely() -> Result<()> {
     let mut r = h.join(&m, "Fin", true)?;
     assert!(h.command(&m, &mut r, "!spec").is_err());
     step(&mut h, &m, &mut r, 250)?;
-    let old = r.pr_ns.context("run")?;
+    let old = r.pr_ns().context("run")?;
     h.command(&m, &mut r, "!r")?;
     for (command, world) in [("!bot", true), ("sm_spec pr", false), ("!replay", true)] {
         h.command(&m, &mut r, command)?;
@@ -760,7 +883,7 @@ fn spectating_a_bot_holds_player_io_and_restarts_safely() -> Result<()> {
         assert!(h.command(&m, &mut r, "!save").is_err());
         step(&mut h, &m, &mut r, 300)?;
         assert!(
-            r.ghosts[usize::from(!world)]
+            r.ghosts()[usize::from(!world)]
                 .as_ref()
                 .context("missing bot")?
                 .cut
@@ -771,7 +894,7 @@ fn spectating_a_bot_holds_player_io_and_restarts_safely() -> Result<()> {
         h.step(&m, &mut r, UserCmd::default())?;
         assert_eq!(r.phase(), Phase::Ready);
         assert!(!r.watching());
-        assert_eq!(r.pr_ns, Some(old));
+        assert_eq!(r.pr_ns(), Some(old));
     }
     Ok(())
 }
@@ -786,13 +909,13 @@ fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Resu
     let full = a.board();
     step(&mut h, &m, &mut a, 175)?;
     assert_eq!(a.phase(), Phase::Finished);
-    let whole = a.pr_ns.context("full record")?;
+    let whole = a.pr_ns().context("full record")?;
     h.command(&m, &mut a, "sm_stage 2")?;
     let stage = a.board();
     assert_eq!(stage.stage, 2);
     assert_eq!(a.phase(), Phase::Ready);
     assert!(a.hud_facts().single_stage);
-    let best = a.pr_ns.context("in-run stage record")?;
+    let best = a.pr_ns().context("in-run stage record")?;
     // The full-speed runner leaves the stage area at x=317 and crosses
     // the finish at x=533. Arrival at x=283 is not the stage start.
     assert!((best as i64 - 830_769_231).abs() < 2000, "{best}");
@@ -803,7 +926,12 @@ fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Resu
     assert!(first.run.elapsed_ns + best + 120_000_000 < whole);
     for cmd in ["!wr", "sm_pr", "!wrs 2", "!top", "!rank"] {
         h.command(&m, &mut a, cmd)?;
-        assert!(a.notice.text.contains("Mira"), "{}: {}", cmd, a.notice.text);
+        assert!(
+            a.latest_notice().text.contains("Mira"),
+            "{}: {}",
+            cmd,
+            a.latest_notice().text
+        );
     }
     for cmd in ["!stage 0", "!s3", "!stage 2 p", "!stage 2 garbage"] {
         assert!(h.command(&m, &mut a, cmd).is_err());
@@ -811,7 +939,7 @@ fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Resu
     }
     h.command(&m, &mut a, "!spec")?;
     assert!(a.watching());
-    let bot = a.ghosts[0].as_ref().context("missing stage replay")?;
+    let bot = a.ghosts()[0].as_ref().context("missing stage replay")?;
     assert_eq!(bot.record.run.board, stage);
     assert!((bot.pose.position.x - 317.).abs() < 0.01);
     h.command(&m, &mut a, "!r")?;
@@ -820,7 +948,7 @@ fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Resu
     assert_eq!(a.player.position.x, 300.);
     let mut b = h.join(&m, "Dan", false)?;
     h.command(&m, &mut b, "!s2")?;
-    assert_eq!(b.wr_ns, Some(best));
+    assert_eq!(b.wr_ns(), Some(best));
     for _ in 0..50 {
         h.step(&m, &mut b, UserCmd::default())?;
     }
@@ -849,7 +977,7 @@ fn surf_stages_launch_independently_and_reuse_full_run_section_records() -> Resu
     h.command(&m, &mut b, "!m")?;
     assert_eq!(b.board(), full);
     assert!(!b.hud_facts().single_stage);
-    assert_eq!(b.pr_ns, None);
+    assert_eq!(b.pr_ns(), None);
     h.command(&m, &mut b, "sm_b1")?;
     assert_eq!(b.board().track, 1);
     assert_eq!(b.board().stage, 0);
@@ -893,7 +1021,7 @@ fn solo_stage_requires_its_own_checkpoints_and_practice_stays_unranked() -> Resu
     h.command(&m, &mut r, "!r")?;
     step(&mut h, &m, &mut r, 110)?;
     assert_eq!(r.phase(), Phase::Finished);
-    assert!(r.pr_ns.is_some());
+    assert!(r.pr_ns().is_some());
     Ok(())
 }
 
@@ -994,13 +1122,13 @@ fn paired_stage_and_checkpoint_brushes_are_alternatives_on_one_board() -> Result
     assert_eq!(splits[1].kind, Stage);
     h.command(&m, &mut a, "!s2")?;
     let board = a.board();
-    let time = a.pr_ns.context("B route recognized in full run")?;
+    let time = a.pr_ns().context("B route recognized in full run")?;
     assert_eq!(a.player.position.y, 300.);
     for command in ["sm_s2b", "!r", "!stage 2.1"] {
         h.command(&m, &mut a, command)?;
         assert_eq!(a.board(), board);
         assert_eq!(a.player.position.y, 0.);
-        assert_eq!(a.pr_ns, Some(time));
+        assert_eq!(a.pr_ns(), Some(time));
         assert_eq!(a.phase(), Phase::Ready);
     }
     assert!(h.command(&m, &mut a, "!s 2.2").is_err());
@@ -1126,10 +1254,10 @@ fn paired_named_bonuses_and_numbered_exits_share_one_board() -> Result<()> {
     assert_eq!(r.track(), 2);
     assert_eq!(r.phase(), Phase::Ready);
     h.command(&m, &mut r, "!wrb JADE")?;
-    assert!(r.notice.text.contains("Bonus 2"));
+    assert!(r.latest_notice().text.contains("Bonus 2"));
     assert!(h.command(&m, &mut r, "!b orphan").is_err());
     h.command(&m, &mut r, "!bonuses")?;
-    assert!(r.notice.text.contains("jade"));
+    assert!(r.latest_notice().text.contains("jade"));
     h.command(&m, &mut r, "!b1")?;
     assert_eq!(r.track(), 1);
     Ok(())
@@ -1259,7 +1387,7 @@ fn compound_map_gate_times_only_the_brush_union_and_survives_other_edits() -> Re
     assert_eq!(r.phase(), Phase::Finished);
     let board = r.board();
     h.command(&m, &mut r, "!ghost both")?;
-    for bot in r.ghosts.iter().flatten() {
+    for bot in r.ghosts().iter().flatten() {
         assert_eq!(bot.pose.position.x, 48.);
     }
     let mut db = Sqlite::memory()?;
@@ -1338,7 +1466,7 @@ fn keep_the_launch_jump_without_counting_unused_hops_or_changing_the_clock() -> 
     let read = r.hud_facts();
     assert_eq!(read.jumps, 1);
     h.command(&m, &mut r, "!wr")?;
-    assert!(r.notice.text.contains("1 jump"));
+    assert!(r.latest_notice().text.contains("1 jump"));
     h.command(&m, &mut r, "!r")?;
     assert_eq!(r.hud_facts().jumps, 0);
     Ok(())
@@ -1572,7 +1700,10 @@ fn movement_timer_exit_is_distinct_from_speed_clamp_and_emits_hooks() -> Result<
     use carve_plugins::AudioCue;
     struct Probe(Arc<AtomicUsize>);
     impl Plugin for Probe {
-        fn on_audio(&mut self, _: &Runner, cue: AudioCue) {
+        fn observe(&mut self, _: ObserverFacts<'_>, hook: Hook<'_>, _: &mut Effects) -> Result<()> {
+            let Hook::Audio(cue) = hook else {
+                return Ok(());
+            };
             let mask = match cue {
                 AudioCue::Jump => 1,
                 AudioCue::Land => 2,
@@ -1581,6 +1712,7 @@ fn movement_timer_exit_is_distinct_from_speed_clamp_and_emits_hooks() -> Result<
                 _ => 0,
             };
             self.0.fetch_or(mask, Ordering::Relaxed);
+            Ok(())
         }
     }
     let map = map()?;
@@ -1639,10 +1771,10 @@ fn admin_invalidation_commands_recover_old_times_and_recompute_ranks() -> Result
         .saved
         .context("new WR")?;
     h.command(&map, &mut a, &format!("!invalidate {} test", bad.0))?;
-    assert_eq!(a.pr_ns, Some(1_300_000_000));
+    assert_eq!(a.pr_ns(), Some(1_300_000_000));
     h.command(&map, &mut a, "!delwr invalid run")?;
-    assert_eq!(a.pr_ns, Some(1_800_000_000));
-    assert_eq!(a.wr_ns, Some(1_600_000_000));
+    assert_eq!(a.pr_ns(), Some(1_800_000_000));
+    assert_eq!(a.wr_ns(), Some(1_600_000_000));
     assert_eq!(h.storage().rank(b, a.id)?.personal.context("rank")?.0, 2);
     Ok(())
 }
@@ -1708,7 +1840,7 @@ fn stage_drill_rearms_without_leaking_a_ranked_time() -> Result<()> {
             break;
         }
     }
-    assert!(a.notice.text.contains("Practice"));
+    assert!(a.latest_notice().text.contains("Practice"));
     assert_ne!(selected, a.view_epoch);
     assert_eq!(a.phase(), Phase::Ready);
     assert_eq!(a.board().stage, 1);
@@ -1784,21 +1916,21 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
     h.command(&m, &mut r, "!p")?;
     assert_ne!(r.tools_revision(), tools);
     assert_eq!((r.hud_facts().selection, r.hud_facts().saved), (1, 1));
-    assert!(r.notice.text.ends_with("(saved CP #1/15)"));
+    assert!(r.latest_notice().text.ends_with("(saved CP #1/15)"));
     assert_eq!(r.player.velocity, Vec3::ZERO, "teleport");
     h.command(&m, &mut r, "!spec")?;
     assert_eq!(r.playback().context("resume")?.tick, 3);
     h.command(&m, &mut r, "!seek tick 51")?;
-    let prev = r.ghosts[1].as_ref().context("PR")?.pose;
+    let prev = r.ghosts()[1].as_ref().context("PR")?.pose;
     h.command(&m, &mut r, "!seek step")?;
-    let frame = r.ghosts[1].as_ref().context("PR")?.pose;
+    let frame = r.ghosts()[1].as_ref().context("PR")?.pose;
     let replay_elapsed = r.hud_facts().elapsed_ns;
     let io = r.view_io().clone();
     let epoch = r.view_epoch;
     h.command(&m, &mut r, "!practice")?;
     assert_eq!((r.stance(), r.phase()), (Stance::Practice, Phase::Practice));
     assert_ne!(r.view_epoch, epoch);
-    assert!(r.ghosts.iter().all(Option::is_none));
+    assert!(r.ghosts().iter().all(Option::is_none));
     assert_eq!(r.player.position, frame.position);
     assert_eq!(
         (r.player.pitch, r.player.yaw, r.player.ducked),
@@ -1810,8 +1942,8 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
         (frame.position - prev.position) / Physics::BHOP.rate.dt()
     );
     assert_eq!(r.io, io);
-    assert!(r.notice.text.starts_with("Practice from replay"));
-    assert!(r.notice.text.ends_with("(saved CP #2/15)"));
+    assert!(r.latest_notice().text.starts_with("Practice from replay"));
+    assert!(r.latest_notice().text.ends_with("(saved CP #2/15)"));
     assert_eq!((r.hud_facts().selection, r.hud_facts().saved), (2, 2));
     assert_eq!(r.practice_elapsed(), Some(replay_elapsed));
     let player = r.player;
@@ -1825,8 +1957,8 @@ fn practice_from_replay_is_transactional_and_resumes_the_exact_frame() -> Result
     for exit in ["!spec", "!spec off", "!r"] {
         h.command(&m, &mut r, "!spec")?;
         assert_eq!(r.playback().context("resumed")?.tick, 52);
-        assert_eq!(r.ghosts[1].as_ref().context("PR")?.pose, frame);
-        assert!(r.notice.text.starts_with("Resumed replay"));
+        assert_eq!(r.ghosts()[1].as_ref().context("PR")?.pose, frame);
+        assert!(r.latest_notice().text.starts_with("Resumed replay"));
         h.command(&m, &mut r, exit)?;
         assert!(!r.watching());
     }
@@ -1857,14 +1989,14 @@ fn practice_from_replay_with_a_full_bank_preserves_every_slot_and_selection() ->
     let before = r.saves().collect::<Vec<_>>();
     h.command(&m, &mut r, "!spec pr")?;
     h.command(&m, &mut r, "!seek tick 52")?;
-    let frame = r.ghosts[1].as_ref().context("PR")?.pose;
+    let frame = r.ghosts()[1].as_ref().context("PR")?.pose;
     let elapsed = r.hud_facts().elapsed_ns;
     h.command(&m, &mut r, "!p")?;
     assert_eq!(r.phase(), Phase::Practice);
     assert_eq!(r.player.position, frame.position);
     assert_eq!(r.practice_elapsed(), Some(elapsed));
     assert!(
-        r.notice
+        r.latest_notice()
             .text
             .ends_with("(checkpoints full 15/15 — delete one to save)")
     );
@@ -1886,7 +2018,7 @@ fn refresh_keeps_superseded_wr_and_pr_bookmarks_until_invalidated() -> Result<()
         seed_replay(&mut h, &r, 100)?;
         h.command(&m, &mut r, &format!("!spec {selector}"))?;
         let old = r
-            .ghosts
+            .ghosts()
             .iter()
             .flatten()
             .next()
@@ -1898,12 +2030,15 @@ fn refresh_keeps_superseded_wr_and_pr_bookmarks_until_invalidated() -> Result<()
         let other = h.join(&m, "Faster", false)?;
         seed_replay(&mut h, if selector == "wr" { &other } else { &r }, 85)?;
         h.command(&m, &mut r, "!spec")?;
-        assert!(!r.notice.text.contains("Watching WR"));
+        assert!(!r.latest_notice().text.contains("Watching WR"));
         for _ in 0..2 {
             h.refresh_ranks(&m, &mut r)?;
             assert_eq!(r.playback().context("resumed")?.tick, 47);
             assert!(!r.hud_facts().watching.context("watching")?.world);
-            assert_eq!(r.ghosts[1].as_ref().context("archive slot")?.record.id, old);
+            assert_eq!(
+                r.ghosts()[1].as_ref().context("archive slot")?.record.id,
+                old
+            );
         }
         h.admin().invalidate(old, r.id, "review")?;
         h.refresh_ranks(&m, &mut r)?;
@@ -1925,18 +2060,18 @@ fn beaten_wr_moves_to_archive_slot_without_interrupting_a_pinned_view() -> Resul
     h.command(&m, &mut r, "!seek tick 47")?;
     h.command(&m, &mut r, "!seek pause")?;
     let playback = r.playback();
-    let old = r.ghosts[0].as_ref().context("WR")?.record.id;
+    let old = r.ghosts()[0].as_ref().context("WR")?.record.id;
     let mut other = h.join(&m, "Faster", false)?;
     h.command(&m, &mut other, "!ghost wr")?;
     seed_replay(&mut h, &other, 85)?;
     h.refresh_ranks(&m, &mut r)?;
     assert_eq!(r.playback(), playback);
     assert!(!r.hud_facts().watching.context("watching")?.world);
-    assert_eq!(r.ghosts[1].as_ref().context("replay")?.record.id, old);
-    assert!(r.ghosts[0].is_none());
-    assert!(r.notice.text.starts_with("Watching replay  •  "));
+    assert_eq!(r.ghosts()[1].as_ref().context("replay")?.record.id, old);
+    assert!(r.ghosts()[0].is_none());
+    assert!(r.latest_notice().text.starts_with("Watching replay  •  "));
     h.refresh_ranks(&m, &mut other)?;
-    assert!(other.ghosts[0].is_none());
+    assert!(other.ghosts()[0].is_none());
     Ok(())
 }
 
@@ -1947,20 +2082,20 @@ fn bookmark_follows_record_identity_and_falls_back_after_invalidation() -> Resul
     let mut r = h.join(&m, "Runner", true)?;
     seed_replay(&mut h, &r, 100)?;
     h.command(&m, &mut r, "!spec #1")?;
-    let old = r.ghosts[1].as_ref().context("old")?.record.id;
+    let old = r.ghosts()[1].as_ref().context("old")?.record.id;
     h.command(&m, &mut r, "!seek tick 47")?;
     h.command(&m, &mut r, "!r")?;
     let second = h.join(&m, "Faster", false)?;
     seed_replay(&mut h, &second, 85)?;
     h.command(&m, &mut r, "!spec")?;
     assert_eq!(r.playback().context("resumed")?.tick, 47);
-    assert_eq!(r.ghosts[1].as_ref().context("old")?.record.id, old);
+    assert_eq!(r.ghosts()[1].as_ref().context("old")?.record.id, old);
     h.command(&m, &mut r, "!spec off")?;
     h.command(&m, &mut r, &format!("!invalidate {} test", old.0))?;
     h.command(&m, &mut r, "!spec")?;
     assert_eq!(r.playback().context("new")?.tick, 0);
     assert_eq!(
-        r.ghosts[0].as_ref().context("new WR")?.record.run.player,
+        r.ghosts()[0].as_ref().context("new WR")?.record.run.player,
         second.id
     );
     Ok(())
@@ -2025,13 +2160,13 @@ fn shared_replay_targets_resolve_the_same_board_and_errors() -> Result<()> {
             }
             for (arg, n) in cases {
                 h.command(&m, &mut r, &format!("!{verb} {arg}"))?;
-                let bot = r.ghosts.iter().flatten().next().context("replay")?;
+                let bot = r.ghosts().iter().flatten().next().context("replay")?;
                 assert_eq!(bot.record.name, format!("Runner{n}"), "{verb} {arg}");
-                assert!(r.notice.text.contains(&bot.record.name));
+                assert!(r.latest_notice().text.contains(&bot.record.name));
                 assert_eq!(r.watching(), verb == "spec");
                 for off in ["OFF", "none", "Stop"] {
                     h.command(&m, &mut r, &format!("!{verb} {off}"))?;
-                    assert!(!r.watching() && r.ghosts.iter().all(Option::is_none));
+                    assert!(!r.watching() && r.ghosts().iter().all(Option::is_none));
                 }
             }
         }
@@ -2064,7 +2199,7 @@ fn next_skips_a_tie_and_a_missing_tape_within_three_places() -> Result<()> {
     for verb in ["ghost", "spec"] {
         h.command(&m, &mut runner, &format!("!{verb} next"))?;
         assert_eq!(
-            runner.ghosts[1]
+            runner.ghosts()[1]
                 .as_ref()
                 .context("fallback")?
                 .record
@@ -2107,12 +2242,12 @@ fn next_finds_a_faster_saved_ghost_well_below_top_ten() -> Result<()> {
             h.command(&m, &mut r, "!spec NEXT")?;
             assert!(r.watching());
             assert_eq!(
-                r.ghosts[1].as_ref().context("next")?.record.name,
+                r.ghosts()[1].as_ref().context("next")?.record.name,
                 "Runner14"
             );
             h.command(&m, &mut r, "!ghost next")?;
             assert_eq!(
-                r.ghosts[1]
+                r.ghosts()[1]
                     .as_ref()
                     .context("missing faster ghost")?
                     .record
@@ -2123,9 +2258,9 @@ fn next_finds_a_faster_saved_ghost_well_below_top_ten() -> Result<()> {
             assert!(!r.watching());
             h.command(&m, &mut r, "!r")?;
             step(&mut h, &m, &mut r, 75)?;
-            assert!(r.ghosts[1].as_ref().context("next")?.pose.position.x > 60.);
+            assert!(r.ghosts()[1].as_ref().context("next")?.pose.position.x > 60.);
             h.command(&m, &mut r, "!ghost off")?;
-            assert!(r.ghosts.iter().all(Option::is_none));
+            assert!(r.ghosts().iter().all(Option::is_none));
         }
     }
     Ok(())
@@ -2449,7 +2584,7 @@ fn authoritative_stage_splits_ranked_and_guest_finishes() -> Result<()> {
                     ..Default::default()
                 },
             )?;
-            if let Some((tick, tone)) = r.timer_tone
+            if let Some((tick, tone)) = r.timer_tone()
                 && tick == r.clock()
             {
                 tones.push(tone);
@@ -2475,14 +2610,14 @@ fn authoritative_stage_splits_ranked_and_guest_finishes() -> Result<()> {
     let mut b = h.join(&m, "Brook", false)?;
     h.command(&m, &mut b, "!s2")?;
     step(&mut h, &m, &mut b, 110)?;
-    assert_eq!(b.timer_tone.map(|e| e.1), Some(PersonalBest));
+    assert_eq!(b.timer_tone().map(|e| e.1), Some(PersonalBest));
     let mut guest = h.join_as(&m, carve_db::AccountId::guest(42), "guest", "Drift", false)?;
     step(&mut h, &m, &mut guest, 175)?;
     assert_eq!(guest.phase(), Phase::Finished);
-    assert_eq!(guest.timer_tone.map(|e| e.1), Some(Finish));
+    assert_eq!(guest.timer_tone().map(|e| e.1), Some(Finish));
     assert_eq!(guest.context().finish, Some(Finish));
-    assert!(guest.pr_ns.is_none());
-    assert_eq!(guest.notice.tone, carve_plugins::Tone::Finish);
+    assert!(guest.pr_ns().is_none());
+    assert_eq!(guest.latest_notice().tone, carve_plugins::Tone::Finish);
     Ok(())
 }
 
@@ -2507,7 +2642,7 @@ fn late_section_receipts_cannot_overwrite_the_split_or_the_finish() -> Result<()
         host.start_writer()?;
         let mut runner = host.join(&world, "Lake", false)?;
         step(&mut host, &world, &mut runner, 155)?;
-        let split = runner.timer_tone.context("stage split")?;
+        let split = runner.timer_tone().context("stage split")?;
         assert_eq!(split.1, TimerEdge::Split);
         assert_eq!(
             runner.hud_facts().comparison.context("stage")?.gate,
@@ -2525,10 +2660,13 @@ fn late_section_receipts_cannot_overwrite_the_split_or_the_finish() -> Result<()
             host.confirm(&world, &mut runner, &item)?;
             item.publish(&mut runner);
             if stage != 0 {
-                assert_eq!(runner.timer_tone, Some(split));
+                assert_eq!(runner.timer_tone(), Some(split));
                 assert_eq!(runner.context().finish, None);
             } else {
-                assert_eq!(runner.timer_tone.map(|v| v.1), Some(TimerEdge::WorldRecord));
+                assert_eq!(
+                    runner.timer_tone().map(|v| v.1),
+                    Some(TimerEdge::WorldRecord)
+                );
                 assert_eq!(runner.context().finish, Some(TimerEdge::WorldRecord));
                 assert_eq!(
                     runner.hud_facts().comparison.context("finish")?.gate,
@@ -2613,14 +2751,14 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     let mut runner = vip.join_as(&map, AccountId(102), "suite", "Pilot", false)?;
     step(&mut vip, &map, &mut runner, 265)?;
     assert_eq!(runner.phase(), Phase::Finished);
-    assert!(runner.wr_ns.is_none());
+    assert!(runner.wr_ns().is_none());
     vip.dispatch_records()?;
     let receipt = vip.next_receipt(true).context("missing receipt")?;
     assert!(receipt.failure().is_none(), "{:?}", receipt.failure());
     let (record, run) = receipt.durable_wr().context("missing official WR")?;
     assert_eq!(checked.load(Ordering::Relaxed), 1);
     vip.confirm(&map, &mut runner, &receipt)?;
-    assert_eq!(runner.wr_ns, Some(run.elapsed_ns));
+    assert_eq!(runner.wr_ns(), Some(run.elapsed_ns));
     let (_, splits, bytes) = db.stored_inputs(record)?;
     let tape = db.replay(record)?;
     assert!(!tape.is_empty());
@@ -2645,7 +2783,7 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     vip.dispatch_records()?;
     let second = vip.next_receipt(true).context("second")?;
     vip.confirm(&map, &mut other, &second)?;
-    assert!(second.durable_wr().is_none() && other.pr_ns.is_some());
+    assert!(second.durable_wr().is_none() && other.pr_ns().is_some());
     assert_eq!(db.rank(run.board, other.id)?.personal.context("PR")?.0, 2);
     assert_eq!(checked.load(Ordering::Relaxed), 1);
     vip.storage().poll()?;
@@ -2825,13 +2963,13 @@ fn identical_attempts_only_promote_the_matching_receipt() -> Result<()> {
         assert_ne!(r.attempt(), attempt);
         assert_eq!(r.hud_facts().elapsed_ns, elapsed);
         host.dispatch_records()?;
-        let split = r.timer_tone;
+        let split = r.timer_tone();
         for i in 0..6 {
             let item = host.next_receipt(true).context("receipt")?;
             host.confirm(&world, &mut r, &item)?;
             item.publish(&mut r);
             if i < 5 {
-                assert_eq!(r.timer_tone, split);
+                assert_eq!(r.timer_tone(), split);
                 assert_eq!(r.context().finish, None);
                 assert_ne!(r.hud_facts().comparison.map(|c| c.gate), Some(Gate::Finish));
             }
@@ -3002,7 +3140,8 @@ fn over_limit_stage_preserves_later_zone_edge_on_same_tick() -> Result<()> {
     use carve_plugins::{NetworkCompetition, ProofPolicy, WrVerification};
     struct Observer(Arc<AtomicUsize>);
     impl Plugin for Observer {
-        fn on_event(&mut self, _: &mut Services<'_>, r: &mut Runner, e: Event) -> Result<()> {
+        fn observe(&mut self, r: ObserverFacts<'_>, hook: Hook<'_>, _: &mut Effects) -> Result<()> {
+            let Hook::Event(e) = hook else { return Ok(()) };
             if matches!(
                 e,
                 Event::Zone {
@@ -3014,7 +3153,7 @@ fn over_limit_stage_preserves_later_zone_edge_on_same_tick() -> Result<()> {
                 assert!(
                     r.notices().any(|n| n.text.contains("tick limit")),
                     "{:?}",
-                    r.notice.text
+                    r.latest_notice().text
                 );
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
@@ -3037,15 +3176,17 @@ fn over_limit_stage_preserves_later_zone_edge_on_same_tick() -> Result<()> {
         ],
     )?;
     let mut h = Host::new(&map, Physics::BHOP, Box::new(db), "test", 42, 0)?;
-    h.network(NetworkCompetition::Ranked)?;
-    h.ranked_policy(
-        &[Style::Normal],
-        ProofPolicy {
-            require_cin: true,
-            require_ghost: false,
-            wr: WrVerification::Verify,
-        },
-        1,
+    h.configure_network(
+        NetworkCompetition::Ranked,
+        Some(carve_plugins::RankedPolicy {
+            styles: [Style::Normal].into(),
+            proof: ProofPolicy {
+                require_cin: true,
+                require_ghost: false,
+                wr: WrVerification::Verify,
+            },
+            max_ticks: 1,
+        }),
     )?;
     let count = Arc::<AtomicUsize>::default();
     h.register(Observer(count.clone()))?;
@@ -3438,7 +3579,7 @@ fn zone_delete_down_to_zero_timing_zones_preserves_hub_and_reload_parity() -> Re
     assert_eq!(h_single.layout_epoch(), epoch_before);
     assert_eq!(h_single.courses().zones().len(), 1);
     assert!(h_single.storage().zones(ed_single.board().map)?.is_empty());
-    assert!(!ed_single.notice.text.starts_with("Deleted"));
+    assert!(!ed_single.latest_notice().text.starts_with("Deleted"));
 
     // Mode B: map with BSP start+end triggers; multi-Hub refresh + reload parity
     // after deleting saved timing zones down to zero (with and without movement zones).
@@ -3528,7 +3669,7 @@ fn zone_delete_down_to_zero_timing_zones_preserves_hub_and_reload_parity() -> Re
         carve_plugins::courses::Source::Saved
     );
     assert_eq!(
-        ed.notice.text.as_str(),
+        ed.latest_notice().text.as_str(),
         "Deleted Finish 0 on track 0. Use !r when finished."
     );
     hub_b.refresh_courses(&pair_map, 9)?;
@@ -3544,11 +3685,11 @@ fn zone_delete_down_to_zero_timing_zones_preserves_hub_and_reload_parity() -> Re
     assert_eq!(hub_a.layout_epoch(), epoch_before_last.wrapping_add(1));
     assert_eq!(hub_a.courses().source, carve_plugins::courses::Source::Map);
     assert!(
-        ed.notice
+        ed.latest_notice()
             .text
             .contains("Deleted Start 0 on track 0 • reverted to map default course"),
         "unexpected notice: {}",
-        ed.notice.text
+        ed.latest_notice().text
     );
     let persisted = hub_a.storage().zones(ed.board().map)?;
     assert_eq!(persisted.len(), 1);
@@ -3582,7 +3723,7 @@ fn zone_delete_down_to_zero_timing_zones_preserves_hub_and_reload_parity() -> Re
     hub_a.command(&pair_map, &mut ed, "!zone delete autobhop 1")?;
     assert_eq!(hub_a.courses().source, carve_plugins::courses::Source::Map);
     assert_eq!(
-        ed.notice.text.as_str(),
+        ed.latest_notice().text.as_str(),
         "Deleted AutoBhop 1 on track 0. Use !r when finished."
     );
     assert!(hub_a.storage().zones(ed.board().map)?.is_empty());
@@ -3789,9 +3930,11 @@ fn recovered_course_delete_preserves_saved_timing_zones() -> Result<()> {
     h.command(&m, &mut ed, "!zone delete antiprespeed 1")?;
     assert_eq!(h.courses().source, carve_plugins::courses::Source::Saved);
     assert!(
-        !ed.notice.text.contains("reverted to map default course"),
+        !ed.latest_notice()
+            .text
+            .contains("reverted to map default course"),
         "unexpected revert notice: {}",
-        ed.notice.text
+        ed.latest_notice().text
     );
     assert!(
         h.courses().track(1).is_some_and(|t| t.complete),
@@ -3817,7 +3960,11 @@ fn recovered_course_delete_preserves_saved_timing_zones() -> Result<()> {
     let mut ed2 = h2.join(&m, "editor", true)?;
     h2.command(&m, &mut ed2, "!zone delete end track 1")?;
     assert_eq!(h2.courses().source, carve_plugins::courses::Source::Saved);
-    assert!(!ed2.notice.text.contains("reverted to map default course"));
+    assert!(
+        !ed2.latest_notice()
+            .text
+            .contains("reverted to map default course")
+    );
     assert!(
         !h2.storage()
             .zones(map_id2)?
@@ -4067,7 +4214,7 @@ fn practice_swept_clock_rearms_without_rank_capture_or_tone_and_repeats() -> Res
     let clock = first.elapsed_ns.context("clocked")?;
     assert!((1_800_000_000..2_000_000_000).contains(&clock));
     assert_eq!(r.practice_crossings(), 1);
-    assert!(r.timer_tone.is_none() && r.context().finish.is_none());
+    assert!(r.timer_tone().is_none() && r.context().finish.is_none());
     assert_eq!(r.capture_bytes(), 0);
     step(&mut h, &m, &mut r, 30)?;
     assert!(!r.in_end());
@@ -4089,7 +4236,7 @@ fn practice_swept_clock_rearms_without_rank_capture_or_tone_and_repeats() -> Res
         (None, None, None)
     );
     assert_eq!(r.practice_crossings(), 3);
-    assert!(r.timer_tone.is_none());
+    assert!(r.timer_tone().is_none());
     assert!(h.storage().best(r.board(), None)?.is_none());
     // Walk back through a real start edge after invalidation.
     r.player.position.x = 50.;
@@ -4127,7 +4274,7 @@ fn flying_through_finish_is_a_single_unclocked_practice_crossing() -> Result<()>
     assert_eq!(r.completion(), Some(finish));
     assert_eq!(r.practice_crossings(), 1);
     assert_eq!(r.capture_bytes(), 0);
-    assert!(r.timer_tone.is_none() && r.hud_facts().comparison.is_none());
+    assert!(r.timer_tone().is_none() && r.hud_facts().comparison.is_none());
     assert!(h.storage().best(r.board(), None)?.is_none());
     Ok(())
 }

@@ -17,6 +17,8 @@ mod sqlite;
 mod worker;
 pub use projection::Projection;
 #[cfg(feature = "test-support")]
+pub use projection::{RankReads, take_rank_reads};
+#[cfg(feature = "test-support")]
 pub use worker::delayed;
 pub use worker::{
     BatchPort, Counters, Limits as VerifierLimits, MAX_RANKED_TICKS, Recheck, RecordFailure,
@@ -41,6 +43,12 @@ impl AccountId {
     pub const LOCAL: Self = Self(-1);
     pub fn guest(token: u64) -> Self {
         Self(((token as i64) | i64::MIN | 1) & !2)
+    }
+    pub fn signed(self) -> bool {
+        self.0 > 0
+    }
+    pub fn local_runner(self) -> bool {
+        self == Self::LOCAL || (self.0 < -1 && !self.unranked())
     }
     pub fn unranked(self) -> bool {
         self.0 < -1 && self.0 & 1 == 1
@@ -255,8 +263,8 @@ fn validate_account(id: AccountId, provider: &str, name: &str) -> Result<()> {
             "legacy" => false,
             "fixture" => id == AccountId::fixture(name),
             "local" => id == AccountId::LOCAL,
-            "guest" => id.0 < -1 && id.0 & 1 == 1,
-            _ => id.0 > 0,
+            "guest" => id.unranked(),
+            _ => id.signed(),
         },
         "invalid account namespace"
     );

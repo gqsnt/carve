@@ -286,7 +286,14 @@ fn imported(source: &Fixture, record: &Record, dir: &Path) -> Result<()> {
         assert_eq!(card.wr_ns, Some(run.elapsed_ns));
         assert!(card.historical && card.holder.is_some());
         // A live broadcast moves the clock ahead of the rank projection.
-        session.runner.wr_ns = Some(run.elapsed_ns - 1);
+        carve_plugins::WorldRecord::new(
+            carve_db::Run {
+                elapsed_ns: run.elapsed_ns - 1,
+                ..run
+            },
+            &[],
+        )
+        .apply(&mut session.runner);
         let card = session.context();
         assert!(!card.historical && card.holder.is_none());
         assert_eq!(card.wr_ns, Some(run.elapsed_ns - 1));

@@ -27,8 +27,8 @@ impl IdentityScope {
     pub fn allows(self, id: AccountId) -> bool {
         match self {
             // Negative even IDs belong exclusively to offline fixture runners.
-            Self::Local => id == AccountId::LOCAL || (id.0 < -1 && !id.unranked()),
-            Self::Signed => id.0 > 0,
+            Self::Local => id.local_runner(),
+            Self::Signed => id.signed(),
         }
     }
 }
@@ -59,6 +59,48 @@ impl ProofPolicy {
 pub struct ExpectedCourse {
     pub course_sha256: Hash,
     pub rules_sha256: Hash,
+}
+
+/// Complete network settings resolved by the server before admission.
+/// A certified layout pins these together for the entire attempt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RankedPolicy {
+    pub styles: Arc<[Style]>,
+    pub proof: ProofPolicy,
+    pub max_ticks: u32,
+}
+impl RankedPolicy {
+    pub fn standard(replays: bool) -> Self {
+        Self {
+            styles: NETWORK_STYLES.into(),
+            proof: ProofPolicy::standard(true, replays),
+            max_ticks: carve_db::MAX_RANKED_TICKS,
+        }
+    }
+    pub fn validate(&self, replays: bool) -> Result<()> {
+        ensure!(
+            self.proof.require_cin && self.proof.wr == WrVerification::Verify,
+            "ranked proof requires CIN and WR verification"
+        );
+        ensure!(
+            !self.proof.require_ghost || replays,
+            "ranked ghost policy requires replays"
+        );
+        ensure!(
+            !self.styles.is_empty()
+                && self
+                    .styles
+                    .iter()
+                    .enumerate()
+                    .all(|(i, s)| NETWORK_STYLES.contains(s) && !self.styles[..i].contains(s)),
+            "empty, duplicate or unsupported ranked style"
+        );
+        ensure!(
+            (1..=carve_db::MAX_RANKED_TICKS).contains(&self.max_ticks),
+            "invalid ranked tick limit"
+        );
+        Ok(())
+    }
 }
 
 pub struct CertifiedRules {
@@ -116,6 +158,13 @@ impl CertifiedRules {
     }
     fn signed(world: &Shared) -> Self {
         Self::new(world, IdentityScope::Signed)
+    }
+    pub fn policy(&self) -> RankedPolicy {
+        RankedPolicy {
+            styles: self.allowed_styles.clone(),
+            proof: self.proof,
+            max_ticks: self.max_ticks,
+        }
     }
     pub fn identity(&self) -> IdentityScope {
         self.identity
@@ -212,20 +261,13 @@ impl Competition {
 }
 
 impl Shared {
-    pub(super) fn certify(&mut self, network: Option<NetworkCompetition>) {
-        self.competition = if self.scratch || !self.setup.features.zones {
-            Competition::Practice
-        } else {
-            match network {
-                Some(NetworkCompetition::Practice) => Competition::Practice,
-                Some(NetworkCompetition::Ranked) => {
-                    Competition::Ranked(Arc::new(CertifiedRules::signed(self)))
-                }
-                None => Competition::Ranked(Arc::new(CertifiedRules::local(self))),
-            }
-        };
+    pub(super) fn certify_local(&mut self) {
+        if !self.scratch && self.setup.features.zones {
+            self.competition = Competition::Ranked(Arc::new(CertifiedRules::local(self)));
+        }
     }
     pub(super) fn replace_courses(&mut self, courses: Courses) {
+        self.world_lines = Default::default();
         self.courses = Arc::new(courses);
         if let Competition::Ranked(old) = &self.competition {
             let mut rules = CertifiedRules::new(self, old.identity);
@@ -238,51 +280,71 @@ impl Shared {
 }
 
 impl Host {
-    pub fn ranked_policy(
-        &mut self,
-        styles: &[Style],
-        proof: ProofPolicy,
-        max_ticks: u32,
-    ) -> Result<()> {
-        ensure!(
-            proof.require_cin
-                && proof.wr == WrVerification::Verify
-                && (!proof.require_ghost || self.shared.setup.features.replays)
-                && !styles.is_empty()
-                && styles.iter().all(|s| NETWORK_STYLES.contains(s))
-                && (1..=carve_db::MAX_RANKED_TICKS).contains(&max_ticks),
-            "invalid ranked policy"
-        );
-        let Competition::Ranked(rules) = &mut self.shared.competition else {
-            anyhow::bail!("practice world")
-        };
-        let rules = Arc::get_mut(rules).context("ranked policy already pinned")?;
-        ensure!(
-            rules.identity == IdentityScope::Signed,
-            "not a network world"
-        );
-        rules.allowed_styles = Arc::from(styles);
-        rules.proof = proof;
-        rules.max_ticks = max_ticks;
-        Ok(())
-    }
     pub fn competition(&self) -> &Competition {
         &self.shared.competition
     }
-    /// Called before a standalone offline world accepts any network peers.
-    pub fn network(&mut self, policy: NetworkCompetition) -> Result<()> {
-        ensure!(
-            policy == NetworkCompetition::Practice
-                || self.shared.setup.features.zones && !self.shared.scratch,
-            "ranked play requires timing zones and writable storage"
-        );
-        self.shared.certify(Some(policy));
+    pub fn network_mode(&self) -> Option<NetworkCompetition> {
+        self.shared.network
+    }
+    pub fn network(&mut self, mode: NetworkCompetition) -> Result<()> {
+        self.configure_network(mode, None)
+    }
+    /// Validate first, then replace the complete policy in one operation.
+    /// Binding an already configured world preserves all signed settings.
+    pub fn configure_network(
+        &mut self,
+        mode: NetworkCompetition,
+        policy: Option<RankedPolicy>,
+    ) -> Result<()> {
+        let next = match mode {
+            NetworkCompetition::Practice => {
+                ensure!(policy.is_none(), "ranked settings on practice world");
+                Competition::Practice
+            }
+            NetworkCompetition::Ranked => {
+                ensure!(
+                    self.shared.setup.features.zones && !self.shared.scratch,
+                    "ranked play requires timing zones and writable storage"
+                );
+                let replays = self.shared.setup.features.replays;
+                let policy = policy
+                    .or_else(|| {
+                        self.competition()
+                            .rules()
+                            .filter(|r| r.identity == IdentityScope::Signed)
+                            .map(|r| r.policy())
+                    })
+                    .unwrap_or_else(|| RankedPolicy::standard(replays));
+                policy.validate(replays)?;
+                let mut rules = CertifiedRules::signed(&self.shared);
+                rules.allowed_styles = policy.styles;
+                rules.proof = policy.proof;
+                rules.max_ticks = policy.max_ticks;
+                Competition::Ranked(Arc::new(rules))
+            }
+        };
+        self.shared.network = Some(mode);
+        self.shared.competition = next;
         Ok(())
     }
 }
 
 impl Runner {
     pub fn competition(&self) -> &Competition {
-        &self.competition
+        &self.core.competition
+    }
+}
+
+#[test]
+fn account_classes_are_disjoint_at_the_competition_boundary() {
+    for (id, local, signed) in [
+        (AccountId::LOCAL, true, false),
+        (AccountId::fixture("fixture"), true, false),
+        (AccountId::guest(17), false, false),
+        (AccountId(17), false, true),
+        (AccountId(0), false, false),
+    ] {
+        assert_eq!(IdentityScope::Local.allows(id), local);
+        assert_eq!(IdentityScope::Signed.allows(id), signed);
     }
 }

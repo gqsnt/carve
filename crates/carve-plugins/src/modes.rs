@@ -6,7 +6,7 @@ use carve_sim::Style;
 fn change_style(s: &mut Services<'_>, r: &mut Runner, style: Style) -> Result<()> {
     let previous = r.player.style;
     r.player.style = style;
-    if let Err(e) = r.restart(s, r.track) {
+    if let Err(e) = r.restart(s, r.core.track) {
         r.player.style = previous;
         return Err(e);
     }
@@ -16,24 +16,17 @@ fn change_style(s: &mut Services<'_>, r: &mut Runner, style: Style) -> Result<()
 }
 
 pub(super) struct Navigation;
-impl Plugin for Navigation {
-    fn on_move(
+impl Navigation {
+    pub(super) fn on_command(
         &mut self,
         s: &mut Services<'_>,
         r: &mut Runner,
-        m: &Movement,
-        _: &mut Events,
+        cmd: Command<'_>,
     ) -> Result<()> {
-        if !s.setup().features.zones && !r.watching() {
-            r.timer.observe_untimed(s.setup().mode, &r.player, m);
-        }
-        Ok(())
-    }
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
         if let Action::Equip(tool) = cmd.action {
             ensure!(cmd.args.is_empty(), "Unexpected weapon arguments");
             ensure!(!r.watching(), "Leave spectate to equip a weapon");
-            r.selection = Some(tool);
+            r.core.selection = Some(tool);
             return Ok(());
         }
         match cmd.action {
@@ -71,21 +64,21 @@ impl Plugin for Navigation {
                         .map(|t| t.track)
                         .context("no bonus start defined")?,
                     Action::Bonus => s.courses().bonus_id(cmd.args)?,
-                    _ => r.track,
+                    _ => r.core.track,
                 };
-                let previous = r.board;
+                let previous = r.core.board;
                 if cmd.action == Action::Restart {
-                    let drill = r.repeat;
+                    let drill = r.practice.repeat;
                     r.restart(s, track)?;
-                    if let Some(repeat) = drill.filter(|_| r.board.stage > 0) {
-                        r.repeat = Some(practice::Repeat::fresh(repeat.drill));
+                    if let Some(repeat) = drill.filter(|_| r.core.board.stage > 0) {
+                        r.practice.repeat = Some(practice::Repeat::fresh(repeat.drill));
                     }
                 } else {
                     r.start(s, track, 0, 0)?;
                 }
                 // Results update the active board. Re-query only when
                 // changing boards, or on an explicit record lookup.
-                if previous != r.board {
+                if previous != r.core.board {
                     r.ranks(s)?;
                 }
                 // Restart is acknowledged by the authoritative reset, timer
@@ -94,8 +87,8 @@ impl Plugin for Navigation {
                     return Ok(());
                 }
                 let style = r.player.style.label();
-                if r.board.stage != 0 {
-                    let stage = r.board.stage;
+                if r.core.board.stage != 0 {
+                    let stage = r.core.board.stage;
                     r.notice(format_args!("Stage {stage} • {style}"));
                 } else if track == 0 {
                     r.notice(format_args!("Main • {style}"));
@@ -114,7 +107,7 @@ impl Plugin for Navigation {
                     .map(courses::gate_id)
                     .transpose()
                     .context("!stage [number] [practice]")?
-                    .unwrap_or((r.timer.stage, r.branch));
+                    .unwrap_or((r.core.timer.stage, r.core.branch));
                 let practice = match words.next() {
                     None => false,
                     Some("practice" | "p") => true,
@@ -124,12 +117,12 @@ impl Plugin for Navigation {
                     n > 0 && words.next().is_none(),
                     "!stage [number] [practice]"
                 );
-                if practice || s.setup().mode != Mode::Surf || s.course(r.track)?.stages == 0 {
-                    return practice::stage(s, r, n, branch);
+                if practice || s.setup().mode != Mode::Surf || s.course(r.core.track)?.stages == 0 {
+                    return r.practice_stage(s, n, branch);
                 }
-                let previous = r.board;
-                r.start(s, r.track, n, branch)?;
-                if previous != r.board {
+                let previous = r.core.board;
+                r.start(s, r.core.track, n, branch)?;
+                if previous != r.core.board {
                     r.ranks(s)?;
                 }
                 r.notice(format_args!("Stage {n}  •  !r to retry  •  !m for main"));
@@ -160,36 +153,43 @@ impl Plugin for Navigation {
 }
 
 pub(super) struct Surf;
-impl Plugin for Surf {
-    fn on_command(&mut self, s: &mut Services<'_>, r: &mut Runner, cmd: Command<'_>) -> Result<()> {
+impl Surf {
+    pub(super) fn on_command(
+        &mut self,
+        s: &mut Services<'_>,
+        r: &mut Runner,
+        cmd: Command<'_>,
+    ) -> Result<()> {
         ensure!(s.setup().features.zones, "Timing disabled");
         let (board, kind, n) = if cmd.action == Action::StageBest {
             let n = if cmd.args.is_empty() {
-                r.timer.stage
+                r.core.timer.stage
             } else {
                 cmd.args.parse()?
             };
             ensure!(
-                r.timer.stages > 1 && (1..=r.timer.stages).contains(&n),
+                r.core.timer.stages > 1 && (1..=r.core.timer.stages).contains(&n),
                 "No such stage"
             );
             (
                 Board {
                     stage: n,
-                    rules: s
-                        .course(r.track)?
-                        .board_rules(s.setup().mode, n, r.board.style),
-                    ..r.board
+                    rules: s.course(r.core.track)?.board_rules(
+                        s.setup().mode,
+                        n,
+                        r.core.board.style,
+                    ),
+                    ..r.core.board
                 },
                 "Stage",
                 n,
             )
         } else {
             let n = if cmd.args.is_empty() {
-                if r.track == 0 {
+                if r.core.track == 0 {
                     s.courses().tracks.get(1).context("No bonuses")?.track
                 } else {
-                    r.track
+                    r.core.track
                 }
             } else {
                 s.courses().bonus_id(cmd.args)?
@@ -200,8 +200,8 @@ impl Plugin for Surf {
                 Board {
                     track: n,
                     stage: 0,
-                    rules: t.board_rules(s.setup().mode, 0, r.board.style),
-                    ..r.board
+                    rules: t.board_rules(s.setup().mode, 0, r.core.board.style),
+                    ..r.core.board
                 },
                 "Bonus",
                 n,
