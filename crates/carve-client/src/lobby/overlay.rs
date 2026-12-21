@@ -102,6 +102,10 @@ pub struct Overlay {
     pub request: Option<Text>,
     pub previous: Option<u32>,
     pub epoch: u32,
+    pub watch: Option<crate::link::Share>,
+    pub finish: Option<u64>,
+    pub(super) share: Option<super::dialog::ShareRequest>,
+    pub(super) copying: super::CopyState,
 }
 
 impl Overlay {
@@ -141,6 +145,38 @@ impl Overlay {
         self.hidden = h.hidden;
         self.network = g.server_info().is_some();
         self.tools = g.tools().unwrap_or_default();
+        self.finish = g
+            .run_status()
+            .and_then(|s| s.completion)
+            .filter(|f| {
+                self.network
+                    && g.view.hud.watching.is_none()
+                    && !f.practice
+                    && matches!(
+                        f.outcome,
+                        Some(
+                            carve_net::TimerTone::PersonalBest | carve_net::TimerTone::WorldRecord
+                        )
+                    )
+                    && self
+                        .tools
+                        .finish
+                        .is_some_and(|(_, time)| Some(time) == f.elapsed_ns)
+            })
+            .map(|f| f.serial);
+        self.watch = g
+            .view
+            .playback
+            .filter(|_| {
+                self.network
+                    && g.watch_meta().is_some_and(|m| {
+                        !matches!(m.selector, carve_net::watch::Selector::Saved(_))
+                    })
+            })
+            .map(|p| crate::link::Share::Watch {
+                epoch: g.view.view_epoch,
+                tick: p.tick,
+            });
         self.confirmation = g.controls.confirmation(Instant::now());
         self.status = g.status();
         self.directory(g.view.world_epoch, g.hub());

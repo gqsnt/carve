@@ -20,6 +20,9 @@ sanction_hmac_key_file = "shared/sanction.key"
 allow_guest = false
 # issuer = "<32-byte Ed25519 public key in hex>"
 
+[verifier]
+scope = "top10"
+
 [hub]
 enabled = true
 key_file = "surf-eu.seed"

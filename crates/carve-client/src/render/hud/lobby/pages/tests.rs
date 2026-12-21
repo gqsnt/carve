@@ -386,6 +386,7 @@ fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Resu
         });
     }
     m.browse.records = Some(records);
+    m.live.network = true;
     m.browse.pending = false; // synthetic Records delivered
     let atlas = Atlas::new(1., false)?;
     let mut data = Vec::new();
@@ -431,6 +432,18 @@ fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Resu
             }
             assert!(data.len() < LIMIT);
         }
+        let target = crate::link::Share::Row {
+            generation: 97,
+            index: 0,
+        };
+        let copy = m
+            .hits
+            .iter()
+            .find(|h| h.action == Action::CopyLink(target))
+            .context("missing copy button")?
+            .bounds;
+        m.pointer(copy[0] + copy[2] / 2., copy[1] + copy[3] / 2.);
+        assert_eq!(m.click(MouseButton::Left), Intent::CopyLink(target));
         let spec = Action::Browse(B::Record {
             generation: 97,
             index: 0,

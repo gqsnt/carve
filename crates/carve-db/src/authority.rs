@@ -531,25 +531,45 @@ impl Tx<'_, '_> {
         };
         self.audit(d.actor, action, &reference, target, &body)
     }
+    pub(crate) fn verified(&mut self, id: RecordId, report: ProofReport) -> Result<()> {
+        // This marker also prevents moderation from requeuing a completed proof.
+        // Signals are review data only. They never affect eligibility.
+        let mut detail = format!("commands={}", report.commands);
+        if report.cadence | report.reversals | report.yaw_snap != 0 {
+            use std::fmt::Write;
+            write!(
+                detail,
+                " cadence={} reversals={} yaw_snap={}",
+                report.cadence, report.reversals, report.yaw_snap
+            )?;
+        }
+        self.audit(
+            AccountId(0),
+            "verified_run",
+            &format!("run {}", id.0),
+            None,
+            &detail,
+        )
+    }
     pub(crate) fn finish_verification(
         &mut self,
         id: RecordId,
-        failure: Option<&str>,
+        proof: Result<ProofReport, &str>,
     ) -> Result<VerificationOutcome> {
         // Serialized with other publishers. Another Hub or a staff review
         // may already have decided this exact pending row.
         let current = id!(
             self,
             "SELECT a.id FROM runs r JOIN audit_log a ON a.detail=$1
-            WHERE r.id=$2 AND r.status='pending_review' AND a.action='verify_wr'
+            WHERE r.id=$2 AND r.status='pending_review' AND a.actor=0 AND a.action IN ('verify_wr','verify_run')
             AND NOT EXISTS(SELECT 1 FROM audit_log m WHERE m.id>a.id AND m.detail=a.detail
             AND m.action IN ('pending_review','active','invalidate','restored'))",
             format!("run {}", id.0),
             id.0
         );
-        if current.is_none() {
+        let Some(current) = current else {
             return Ok(VerificationOutcome::Unchanged);
-        }
+        };
         let banned = id!(
             self,
             "SELECT r.id FROM runs r WHERE r.id=$1 AND (
@@ -560,14 +580,18 @@ impl Tx<'_, '_> {
             i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_secs())?
         )
         .is_some();
-        let failure = failure.or(banned.then_some("account banned or erased"));
+        if let Ok(report) = proof {
+            self.verified(id, report)?;
+        }
+        let failure = proof.err().or(banned.then_some("account banned or erased"));
         let reason: String = failure
-            .unwrap_or("WR replay verified")
+            .unwrap_or("Replay verified")
             .chars()
             .filter(|c| !c.is_control())
             .take(120)
             .collect();
-        if banned && id!(self, "SELECT r.id FROM runs r JOIN erased_accounts e ON e.account_id=r.player WHERE r.id=$1", id.0).is_some() {
+        if banned && id!(self, "SELECT r.id FROM runs r JOIN erased_accounts e ON e.account_id=r.player WHERE r.id=$1
+            AND NOT EXISTS(SELECT 1 FROM audit_detail WHERE event=$2 AND body='promoted')", id.0, current).is_some() {
             // Only a never-published, erased candidate can release its own
             // payload pins. Shared objects and incident pins remain live.
             self.audit(AccountId(0), "release_erased_proof", &format!("run {}", id.0), None, "")?;
@@ -590,6 +614,8 @@ impl Tx<'_, '_> {
             } else {
                 reason.trim()
             },
+            // Finishing a pending row cannot withdraw an existing PB.
+            VerifyScope::Wr,
         )?;
         Ok(outcome)
     }
@@ -599,6 +625,7 @@ impl Tx<'_, '_> {
         actor: AccountId,
         state: Eligibility,
         reason: &str,
+        scope: VerifyScope,
     ) -> Result<()> {
         ensure!(
             valid_text(reason, 512) && state != Eligibility::Legacy,
@@ -615,6 +642,8 @@ impl Tx<'_, '_> {
                 "erased proof released"
             );
         }
+        let withdrawing = matches!(state, Eligibility::PendingReview | Eligibility::Invalidated)
+            && id!(self, "SELECT id FROM personal_bests WHERE id=$1", id.0).is_some();
         let player = id!(
             self,
             "UPDATE runs SET status=$1 WHERE id=$2 RETURNING player",
@@ -623,6 +652,9 @@ impl Tx<'_, '_> {
         )
         .context("unknown attempt")?;
         self.rebuild(id)?;
+        if withdrawing {
+            self.hold_promotions(id, scope)?;
+        }
         let label = if state == Eligibility::Invalidated {
             "invalidate"
         } else {
@@ -637,14 +669,80 @@ impl Tx<'_, '_> {
         )
     }
     fn rebuild(&mut self, id: RecordId) -> Result<()> {
+        self.reselect(id)?;
+        let map = id!(self, "SELECT map FROM runs WHERE id=$1", id.0).context("unknown record")?;
+        self.publish(publication::RESET, map)?;
+        Ok(())
+    }
+
+    fn reselect(&mut self, id: RecordId) -> Result<()> {
         exec!(self,"DELETE FROM personal_bests WHERE id IN (
           SELECT r.id FROM runs r JOIN runs changed USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
           WHERE changed.id=$1)",id.0);
         exec!(self,"INSERT INTO personal_bests(id)
           SELECT r.id FROM runs r JOIN runs changed USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
           WHERE changed.id=$1 AND r.status IN ('active','restored','legacy') ORDER BY r.elapsed_ns,r.id LIMIT 1",id.0);
-        let map = id!(self, "SELECT map FROM runs WHERE id=$1", id.0).context("unknown record")?;
-        self.publish(publication::RESET, map)?;
+        Ok(())
+    }
+
+    // Only the replacement PB and runners between the withdrawn time and
+    // its replacement moved up. A hold can expose another PB, so repeat
+    // under the same publication lock until all visible promotions are safe.
+    fn hold_promotions(&mut self, withdrawn: RecordId, scope: VerifyScope) -> Result<()> {
+        let limit = match scope {
+            VerifyScope::TopN(n) => i64::from(n),
+            VerifyScope::Wr | VerifyScope::AllPbs => 1,
+        };
+        let all = scope == VerifyScope::AllPbs;
+        const PROMOTED: &str = "WITH lost AS (SELECT * FROM runs WHERE id=$1),
+        band AS (SELECT r.id FROM records r JOIN lost
+          USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style)
+          ORDER BY r.elapsed_ns,r.id LIMIT $2),
+        candidates AS (SELECT id FROM band UNION SELECT r.id FROM records r JOIN lost
+          USING(map,map_sha256,supplement_sha256,rules_sha256,sim_version,track,stage,style,player)
+          WHERE $3)
+        SELECT r.id FROM candidates c JOIN runs r ON r.id=c.id CROSS JOIN lost l
+        WHERE r.player>0 AND r.provenance='verified_carve' AND r.cin_sha256 IS NOT NULL
+          AND r.status IN ('active','restored')
+          AND (r.player=l.player OR ((r.elapsed_ns,r.id)>(l.elapsed_ns,l.id) AND NOT EXISTS (
+            SELECT 1 FROM band b JOIN runs p ON p.id=b.id
+            WHERE p.player=l.player AND (p.elapsed_ns,p.id)<(r.elapsed_ns,r.id))))
+          AND NOT EXISTS (SELECT 1 FROM audit_log a LEFT JOIN audit_detail d ON d.event=a.id
+            WHERE a.actor=0 AND a.detail='run '||cast(r.id as text)
+            AND (a.action='verified_run' OR (a.action='active' AND d.body='WR replay verified')))";
+        let mut removed = vec![withdrawn];
+        while let Some(id) = removed.pop() {
+            let promoted: Vec<RecordId> = match self {
+                Self::Sqlite(c) => c
+                    .prepare(PROMOTED)?
+                    .query_map(rusqlite::params![id.0, limit, all], |r| {
+                        Ok(RecordId(r.get(0)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?,
+                #[cfg(feature = "postgres")]
+                Self::Pg(c) => c
+                    .query(PROMOTED, &[&id.0, &limit, &all])?
+                    .iter()
+                    .map(|r| r.try_get(0).map(RecordId))
+                    .collect::<Result<_, _>>()?,
+            };
+            for candidate in promoted {
+                exec!(
+                    self,
+                    "UPDATE runs SET status='pending_review' WHERE id=$1",
+                    candidate.0
+                );
+                self.audit(
+                    AccountId(0),
+                    "verify_run",
+                    &format!("run {}", candidate.0),
+                    None,
+                    "promoted",
+                )?;
+                self.reselect(candidate)?;
+                removed.push(candidate);
+            }
+        }
         Ok(())
     }
 
@@ -702,7 +800,7 @@ impl Tx<'_, '_> {
         exec!(
             self,
             "UPDATE audit_detail SET target=NULL WHERE target=$1 AND event IN
-            (SELECT id FROM audit_log WHERE actor=0 AND action='verify_wr')",
+            (SELECT id FROM audit_log WHERE actor=0 AND action IN ('verify_wr','verify_run'))",
             id
         );
         exec!(
@@ -771,7 +869,12 @@ impl Tx<'_, '_> {
             reason.unwrap_or_default(),
         )
     }
-    fn apply(&mut self, op: Operation, key: Option<&SanctionKey>) -> Result<Option<AccountId>> {
+    fn apply(
+        &mut self,
+        op: Operation,
+        key: Option<&SanctionKey>,
+        scope: VerifyScope,
+    ) -> Result<Option<AccountId>> {
         let console = AccountId(0);
         let (p, action) = match op {
             Operation::RevokeKey {
@@ -797,7 +900,7 @@ impl Tx<'_, '_> {
                 return Ok(Some(id));
             }
             Operation::Review(id, state) => {
-                self.review(id, console, state, "operator review")?;
+                self.review(id, console, state, "operator review", scope)?;
                 return Ok(None);
             }
             Operation::Account(p, action) => (p, action),
@@ -870,6 +973,22 @@ pub fn manage_in(
     key: Option<&SanctionKey>,
     blob_dir: Option<&std::path::Path>,
 ) -> Result<Option<AccountId>> {
+    manage_scoped(source, op, key, blob_dir, VerifyScope::Wr)
+}
+
+/// Console reviews must use the same promotion policy as the live realm.
+pub fn manage_scoped(
+    source: hub::Source,
+    op: Operation,
+    key: Option<&SanctionKey>,
+    blob_dir: Option<&std::path::Path>,
+    scope: VerifyScope,
+) -> Result<Option<AccountId>> {
+    VerifierLimits {
+        scope,
+        ..Default::default()
+    }
+    .validate()?;
     match source {
         hub::Source::Sqlite(path) => {
             ensure!(
@@ -880,7 +999,7 @@ pub fn manage_in(
             let tx = store
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let id = Tx::Sqlite(&tx).apply(op, key)?;
+            let id = Tx::Sqlite(&tx).apply(op, key, scope)?;
             tx.commit()?;
             Ok(id)
         }
@@ -891,7 +1010,7 @@ pub fn manage_in(
             pg::migrate(&mut sql, blobs.as_ref())?;
             let mut tx = sql.transaction()?;
             tx.execute("SELECT epoch FROM meta FOR UPDATE", &[])?;
-            let id = Tx::Pg(&mut tx).apply(op, key)?;
+            let id = Tx::Pg(&mut tx).apply(op, key, scope)?;
             tx.commit()?;
             Ok(id)
         }

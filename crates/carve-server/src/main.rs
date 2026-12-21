@@ -146,11 +146,12 @@ fn manage(config: &ServerConfig, args: impl Iterator<Item = std::ffi::OsString>)
         #[cfg(not(feature = "postgres"))]
         Some(_) => bail!("requires the postgres feature"),
     };
-    if let Some(id) = carve_db::authority::manage_in(
+    if let Some(id) = carve_db::authority::manage_scoped(
         source,
         op,
         config.sanction_key()?.as_ref(),
         config.blob_dir.as_deref(),
+        config.verifier.scope,
     )? {
         println!("Local account #{}", id.0);
     } else {

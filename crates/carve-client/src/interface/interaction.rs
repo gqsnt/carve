@@ -243,17 +243,39 @@ impl Interface {
             started,
             replay,
             target,
+            seek: None,
+            arrived: None,
             denied: false,
         });
     }
 
+    /// Link input is numeric. Never enqueue user-supplied command text.
+    pub fn watch_record(
+        &mut self,
+        game: &mut Game,
+        id: i64,
+        tick: Option<u32>,
+    ) -> anyhow::Result<()> {
+        use std::fmt::Write as _;
+        anyhow::ensure!(id > 0, "invalid record");
+        let mut line = carve_net::Text::new();
+        write!(line, "!spec record {id}")?;
+        anyhow::ensure!(game.enqueue(&line), "record request queue is full");
+        self.accepted(game, Intent::command(line), Instant::now());
+        if let Some(request) = &mut self.watch_request {
+            request.seek = tick;
+        }
+        Ok(())
+    }
+
     pub(crate) fn reconcile_camera(&mut self, game: &mut Game) {
-        let Some(request) = &self.watch_request else {
+        let Some(request) = &mut self.watch_request else {
             return;
         };
         let v = &game.view;
         let expired = request.denied
             || request.world != v.world_epoch
+            || request.arrived.is_some_and(|epoch| epoch != v.view_epoch)
             || request.started.elapsed() >= Duration::from_secs(8);
         if !expired && v.view_epoch == request.epoch {
             return;
@@ -262,7 +284,22 @@ impl Interface {
             && v.hud.watching.is_some()
             && request.target.is_none_or(|id| v.focus == Some(id))
             && request.replay == v.playback.is_some();
+        if matched && let Some(tick) = request.seek {
+            // Metadata is reliable but can trail the camera snapshot. Never
+            // seek a replacement focus, another world, or a live subject.
+            request.arrived = Some(v.view_epoch);
+            let Some(meta) = game.watch_meta() else {
+                return;
+            };
+            if meta.selector == carve_net::watch::Selector::Archive
+                && let Intent::Command(line) = super::Scrub::Tick(tick).intent(game)
+                && (!game.seek_ready() || !game.enqueue(line.as_str()))
+            {
+                return;
+            }
+        }
         self.watch_request = None;
+        let v = &game.view;
         if game.controls.modal() == ClientModal::Play {
             if matched && game.controls.owner() != InputOwner::Watch {
                 game.controls

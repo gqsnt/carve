@@ -87,9 +87,29 @@ pub enum Route {
     Connect,
     Hub,
     Watch(SessionId),
+    Record { id: i64, tick: Option<u32> },
     World(u32),
     Channel(u16),
 }
+/// Short-lived selectors understood by the serving session. Only the Hub
+/// can translate these into a durable record id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    Finish(u64),
+    Row { generation: u32, index: u8 },
+    Watch { epoch: u32, tick: u32 },
+}
+
+impl fmt::Display for Share {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Finish(serial) => write!(f, "finish {serial}"),
+            Self::Row { generation, index } => write!(f, "{generation} {index}"),
+            Self::Watch { epoch, .. } => write!(f, "watch {epoch}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub address: Endpoint,
@@ -126,6 +146,19 @@ impl Link {
             "channel" => Route::Channel(number()?.try_into()?),
             "world" => Route::World(number()?.try_into()?),
             "watch" => Route::Watch(SessionId(number()?.try_into()?)),
+            "record" => Route::Record {
+                id: number()?,
+                tick: parts
+                    .next()
+                    .map(|value| -> Result<u32> {
+                        ensure!(
+                            value.bytes().all(|n| n.is_ascii_digit()),
+                            "invalid replay tick"
+                        );
+                        Ok(value.parse()?)
+                    })
+                    .transpose()?,
+            },
             _ => bail!("unknown link action"),
         };
         ensure!(parts.next().is_none(), "unexpected link suffix");
@@ -144,6 +177,7 @@ impl Link {
             Route::Channel(_) => "Visit a channel",
             Route::World(_) => "Visit a world",
             Route::Watch(_) => "Watch a runner",
+            Route::Record { .. } => "Watch a recorded run",
             Route::Hub => "Visit a Hub",
             Route::Connect => "Connect to a server",
         }
@@ -156,12 +190,19 @@ impl std::fmt::Display for Link {
             Connect => "connect",
             Hub => "hub",
             Watch(_) => "watch",
+            Record { .. } => "record",
             World(_) => "world",
             Channel(_) => "channel",
         };
         write!(f, "carve://v1/{route}/{}", self.address)?;
         match self.route {
             Watch(s) => write!(f, "/{s}")?,
+            Record { id, tick } => {
+                write!(f, "/{id}")?;
+                if let Some(tick) = tick {
+                    write!(f, "/{tick}")?;
+                }
+            }
             World(epoch) => write!(f, "/{epoch}")?,
             Channel(id) => write!(f, "/{id}")?,
             _ => (),
@@ -206,6 +247,9 @@ mod tests {
             "world/[::1]:42/4294967295",
             "channel/club.example:4000/65535",
             "watch/hub-1.carve.example:27025/4294967295",
+            "record/club.example:4000/2147483648",
+            "record/127.0.0.1:42/1/0",
+            "record/[::1]:42/9223372036854775807/4294967295",
         ] {
             let url = format!("carve://v1/{action}");
             assert_eq!(Link::parse(&url)?.to_string(), url);
@@ -214,7 +258,14 @@ mod tests {
             "",
             "console/quit",
             "join/127.0.0.1:42/100",
-            "record/club.example:4000/2147483648",
+            "record/club.example:4000/9223372036854775808",
+            "record/club.example:4000/1/4294967296",
+            "record/club.example:4000/1/-1",
+            "record/club.example:4000/1/+1",
+            "record/club.example:4000/1/",
+            "record/club.example:4000/1/10/20",
+            "record/club.example:4000/1?tick=5",
+            "record/club.example:4000/+1",
             "report/[::1]:65535/9223372036854775807",
             "world/[::1]:42/4294967296",
             "channel/club.example:4000/65536",

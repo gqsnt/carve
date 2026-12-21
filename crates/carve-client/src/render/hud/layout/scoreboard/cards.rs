@@ -6,6 +6,7 @@ const GAP: f32 = 12.;
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub(super) struct CardHits {
     pub follow: Option<[f32; 4]>,
+    pub copy: Option<([f32; 4], u64)>,
     pub election_id: u32,
     pub vote_extend: bool,
     pub votes: [Option<[f32; 4]>; 5],
@@ -13,6 +14,12 @@ pub(super) struct CardHits {
 
 impl CardHits {
     pub(super) fn hit(&self, [x, y]: [f32; 2]) -> Option<ScoreAction> {
+        if let Some(([a, b, w, h], serial)) = self.copy
+            && (a..a + w).contains(&x)
+            && (b..b + h).contains(&y)
+        {
+            return Some(ScoreAction::CopyFinish(serial));
+        }
         if let Some([a, b, w, h]) = self.follow
             && (a..a + w).contains(&x)
             && (b..b + h).contains(&y)
@@ -171,10 +178,19 @@ impl CardLayout {
 impl Canvas<'_> {
     pub(super) fn score_cards(&mut self, g: &Game, ui: &Interface) -> CardHits {
         let last = ui.finish.last.filter(|_| g.view.hud.watching.is_none());
-        let layout = CardLayout::build(
+        let share = last.filter(|f| {
+            g.server_info().is_some()
+                && !f.data.practice
+                && matches!(
+                    f.data.outcome,
+                    Some(carve_net::TimerTone::PersonalBest | carve_net::TimerTone::WorldRecord)
+                )
+        });
+        let extra = if share.is_some() { 32. } else { 0. };
+        let mut layout = CardLayout::build(
             self.size,
             g,
-            last.map_or(0., |f| f.height(true)),
+            last.map_or(0., |f| f.height(true) + extra),
             g.vote_prompt(),
         );
         let stack = layout.stack;
@@ -194,7 +210,23 @@ impl Canvas<'_> {
             );
         }
         if let Some(f) = last {
-            self.finish_card(g.mode(), f, stack.result(), true);
+            let rect = stack.result();
+            self.finish_card(g.mode(), f, rect, true);
+            if let Some(f) = share {
+                let [x, y, _, h] = rect;
+                let btn = [x + 15., y + h - 58., 94., 26.];
+                self.rect(
+                    btn,
+                    5.,
+                    if g.controls.score_cursor() {
+                        [20, 74, 72, 255]
+                    } else {
+                        KEY
+                    },
+                );
+                self.center(Small, "Copy link", x + 62., y + h - 45., MINT);
+                layout.hits.copy = Some((stack.map_rect(btn), f.data.serial));
+            }
         }
         if stack.scale < 1. {
             self.shrink_panel(start, [stack.x, stack.top], stack.scale);
@@ -518,6 +550,7 @@ fn three_card_stack_uses_real_heights_with_clear_center_and_bottom() {
                             follow: Some(mapped),
                             election_id: 17,
                             vote_extend: false,
+                            copy: None,
                             votes: [None; 5],
                         };
                         let mid = [mapped[0] + mapped[2] * 0.5, mapped[1] + mapped[3] * 0.5];
@@ -528,6 +561,7 @@ fn three_card_stack_uses_real_heights_with_clear_center_and_bottom() {
                             follow: None,
                             election_id: 17,
                             vote_extend: false,
+                            copy: None,
                             votes: [None; 5],
                         };
                         for (i, slot) in hits.votes.iter_mut().enumerate() {

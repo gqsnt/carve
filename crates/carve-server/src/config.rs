@@ -92,6 +92,8 @@ fn limits<'de, D: serde::Deserializer<'de>>(d: D) -> Result<carve_db::VerifierLi
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Raw {
+        scope: Option<String>,
+        top_n: Option<u16>,
         max_depth: Option<usize>,
         max_bytes_mb: Option<usize>,
         max_per_principal: Option<usize>,
@@ -100,7 +102,18 @@ fn limits<'de, D: serde::Deserializer<'de>>(d: D) -> Result<carve_db::VerifierLi
     }
     let raw = Raw::deserialize(d)?;
     let v = carve_db::VerifierLimits::default();
+    use carve_db::VerifyScope;
+    let scope = match raw.scope.as_deref() {
+        None | Some("wr") => VerifyScope::Wr,
+        Some("top10") => VerifyScope::TopN(raw.top_n.unwrap_or(10)),
+        Some("all_pbs") => VerifyScope::AllPbs,
+        _ => return Err(serde::de::Error::custom("expected wr, top10 or all_pbs")),
+    };
+    if raw.top_n.is_some() && !matches!(scope, VerifyScope::TopN(_)) {
+        return Err(serde::de::Error::custom("top_n requires top10 scope"));
+    }
     let v = carve_db::VerifierLimits {
+        scope,
         max_depth: raw.max_depth.unwrap_or(v.max_depth),
         max_bytes_mb: raw.max_bytes_mb.unwrap_or(v.max_bytes_mb),
         max_per_principal: raw.max_per_principal.unwrap_or(v.max_per_principal),
@@ -676,6 +689,38 @@ mod tests {
         assert!(toml::from_str::<ServerConfig>("[auth]\nsanction_key='typo'").is_err());
         Ok(())
     }
+    #[test]
+    fn verifier_scopes_keep_old_configs_and_ranked_templates_explicit() -> Result<()> {
+        use carve_db::VerifyScope::*;
+        for (fields, scope) in [
+            ("", Wr),
+            ("scope='wr'", Wr),
+            ("scope='top10'", TopN(10)),
+            ("scope='top10'\ntop_n=3", TopN(3)),
+            ("scope='all_pbs'", AllPbs),
+        ] {
+            let c: ServerConfig = toml::from_str(&format!("[verifier]\n{fields}"))?;
+            assert_eq!(c.verifier.scope, scope);
+        }
+        for fields in [
+            "scope='off'",
+            "scope='top10'\ntop_n=0",
+            "scope='top10'\ntop_n=1025",
+        ] {
+            assert!(toml::from_str::<ServerConfig>(&format!("[verifier]\n{fields}")).is_err());
+        }
+        for config in [
+            include_str!("../../../config/deploy/bhop-eu.toml"),
+            include_str!("../../../config/deploy/surf-eu.toml"),
+        ] {
+            assert_eq!(
+                toml::from_str::<ServerConfig>(config)?.verifier.scope,
+                TopN(10)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn public_ranked_requires_authority_and_explicit_safe_rules() -> Result<()> {
         let text = include_str!("../../../config/deploy/surf-eu.toml");

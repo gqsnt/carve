@@ -133,7 +133,11 @@ impl Canvas<'_> {
         let map = m.live.map.unwrap_or_default();
         let n = m.live.tools.count();
         let title = caption!("Ghosts  ·  {map}");
-        let title = self.fit(Label, &title, f.w - 411.);
+        let title = self.fit(
+            Label,
+            &title,
+            f.w - if m.live.watch.is_some() { 517. } else { 411. },
+        );
         self.text(Label, title, f.x, f.head, WHITE);
         self.tool_tag(
             f.x + self.width(Label, title) + 14.,
@@ -142,6 +146,15 @@ impl Canvas<'_> {
             MINT,
         );
         let x = end - if n == 0 { 207. } else { 309. };
+        if let Some(target) = m.live.watch {
+            self.chip(
+                m,
+                [x - 105., f.head - 16., 100., 32.],
+                Action::CopyLink(target),
+                "Copy link",
+                false,
+            );
+        }
         self.chip(
             m,
             [x, f.head - 16., 106., 32.],
@@ -263,9 +276,20 @@ impl Canvas<'_> {
                 tint,
             );
             self.right(Body, &caption!("{s}s left"), end - 12., start + 20., tint);
+            if let Some(serial) = m.live.finish {
+                self.chip(
+                    m,
+                    [end - 103., start + 31., 91., 26.],
+                    Action::CopyLink(crate::link::Share::Finish(serial)),
+                    "Copy link",
+                    false,
+                );
+            }
             self.text(
                 Small,
-                if full {
+                if full && m.live.finish.is_some() {
+                    "Slots full · clear one to save"
+                } else if full {
                     "All 3 slots full — clear a slot below to save"
                 } else {
                     "Save into any empty slot below"

@@ -21,9 +21,9 @@ pub use projection::{RankReads, take_rank_reads};
 #[cfg(feature = "test-support")]
 pub use worker::delayed;
 pub use worker::{
-    BatchPort, Counters, Limits as VerifierLimits, MAX_RANKED_TICKS, Recheck, RecordFailure,
-    RecordGate, RecordReply, Reply, Staged, StorageService, Ticket, UnsupportedProof, Verifier,
-    serve, serve_gameplay,
+    BatchPort, Counters, Limits as VerifierLimits, MAX_RANKED_TICKS, ProofPin, ProofReport,
+    Recheck, RecordFailure, RecordGate, RecordReply, Reply, Staged, StorageService, Ticket,
+    UnsupportedProof, Verifier, VerifyScope, serve, serve_gameplay,
 };
 
 use anyhow::{Result, ensure};

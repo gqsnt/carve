@@ -79,6 +79,29 @@ impl Retry {
 }
 
 impl Session {
+    /// Stay on an already mounted channel for an invitation to this Hub.
+    /// New addresses use the same signed discovery / join path as other links.
+    pub(super) fn watch_on_current_hub(&mut self, link: carve_client::link::Link) -> bool {
+        let carve_client::link::Route::Record { id, tick } = link.route else {
+            return false;
+        };
+        let Screen::Game(play) = &mut self.screen else {
+            return false;
+        };
+        if !self.lobby.same_hub(link.address) {
+            return false;
+        }
+        if play.paused() {
+            self.lobby.back_to_game(play);
+            self.frame_period = super::frame_period(self.lobby.options.fps);
+            self.last_tick = Instant::now();
+        }
+        if let Err(e) = play.ui.watch_record(&mut play.game, id, tick) {
+            play.ui.message(&e.to_string());
+        }
+        true
+    }
+
     pub(super) fn attempt(&self) -> u64 {
         match &self.screen {
             Screen::Game(p) => p.game.local_generation(),

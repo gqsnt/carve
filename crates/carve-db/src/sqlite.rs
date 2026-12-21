@@ -10,6 +10,7 @@ pub struct Sqlite {
     pub(super) db: Connection,
     blobs: Option<FileBlobStore>,
     sanction_key: Option<authority::SanctionKey>,
+    pub(super) verify_scope: VerifyScope,
     access: Option<Access>,
     epoch: i64,
 }
@@ -41,6 +42,7 @@ impl Sqlite {
             db,
             blobs: None,
             sanction_key: None,
+            verify_scope: VerifyScope::Wr,
             access: None,
             epoch: 0,
         })
@@ -100,6 +102,7 @@ impl Sqlite {
         Ok(Self {
             db: Self::immutable_db(path)?,
             sanction_key: None,
+            verify_scope: VerifyScope::Wr,
             access: None,
             epoch: 0,
             blobs: Some(blobs),
@@ -156,6 +159,7 @@ impl Sqlite {
         }
         Ok(Self {
             sanction_key: None,
+            verify_scope: VerifyScope::Wr,
             access: Some(admin_sql::read(&db)?),
             epoch: db.query_row("SELECT COALESCE(max(epoch),0) FROM publication", [], |r| {
                 r.get(0)
@@ -270,6 +274,11 @@ fn preflight(db: &Connection, run: Run, force: bool) -> Result<(bool, bool)> {
     if force {
         return Ok((true, true));
     }
+    let (pb, ahead) = standing(db, run, 10)?;
+    Ok((pb, ahead < 10))
+}
+
+fn standing(db: &Connection, run: Run, limit: i64) -> Result<(bool, i64)> {
     let b = run.board;
     Ok(db.prepare_cached(blob::PREFLIGHT)?.query_row(
         params![
@@ -282,7 +291,8 @@ fn preflight(db: &Connection, run: Run, force: bool) -> Result<(bool, bool)> {
             b.style.wire_id(),
             i64::try_from(run.elapsed_ns)?,
             b.sim_version.name(),
-            run.player.0
+            run.player.0,
+            limit
         ],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
@@ -312,14 +322,19 @@ fn insert(
     let improved = old
         .as_ref()
         .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-    let mut media = media.select(improved, gate.retention(index), || {
-        Ok(preflight(tx, run, false)?.1)
+    let ahead = (improved && gate.needs_rank(index))
+        .then(|| standing(tx, run, gate.count_limit()).map(|v| v.1))
+        .transpose()?;
+    let mut media = media.select(improved, gate.retention(index), || match ahead {
+        Some(n) => Ok(n < 10),
+        None => Ok(preflight(tx, run, false)?.1),
     })?;
     gate.pin(run, &mut media)?;
     let mut result = gate.result(
         index,
         outcome(run, RecordId(0), old.as_ref(), world.as_ref()),
         &media,
+        ahead,
     )?;
     let blob::Prepared {
         cgh,
@@ -332,9 +347,7 @@ fn insert(
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![b.map.0,b.content.map_sha256,b.content.supplement_sha256,b.rules,b.track,b.stage,b.style.wire_id(),
             run.player.0,run.rate.interval().as_nanos() as i64, run.ticks, i64::try_from(run.elapsed_ns)?,run.jumps,run.strafes,run.sync,run.finish_speed,cgh,cin,b.sim_version.name(),if result.pending_review {"pending_review"} else {"active"},cin_inline,revision,Provenance::for_attempt(revision).as_str()])?;
     let id = tx.last_insert_rowid();
-    if result.pending_review {
-        gate.mark(&mut authority::Tx::Sqlite(tx), RecordId(id))?;
-    }
+    gate.mark(&mut authority::Tx::Sqlite(tx), RecordId(id), &result)?;
     if let Some(frames) = inline {
         tx.execute(
             "INSERT INTO ghosts(record,frames) VALUES (?,?)",
@@ -791,7 +804,7 @@ impl AdminPort for Sqlite {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        authority::Tx::Sqlite(&tx).review(id, actor, status, reason)?;
+        authority::Tx::Sqlite(&tx).review(id, actor, status, reason, self.verify_scope)?;
         tx.commit()?;
         Ok(())
     }
@@ -886,12 +899,12 @@ impl Backend for Sqlite {
     fn finish_verification(
         &mut self,
         id: RecordId,
-        failure: Option<&str>,
+        proof: Result<ProofReport, &str>,
     ) -> Result<authority::VerificationOutcome> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = authority::Tx::Sqlite(&tx).finish_verification(id, failure)?;
+        let outcome = authority::Tx::Sqlite(&tx).finish_verification(id, proof)?;
         tx.commit()?;
         Ok(outcome)
     }

@@ -489,7 +489,15 @@ impl Canvas<'_> {
         let rank = a.x + 19.;
         let group = a.x + 96.;
         let player = a.x + 165.;
-        let diff = a.end() - if here { 301. } else { 165. };
+        let share = here && m.live.network;
+        let diff = a.end()
+            - if share {
+                397.
+            } else if here {
+                301.
+            } else {
+                165.
+            };
         let time = diff - 150.;
         self.panel([a.x, a.top, a.w, a.bottom - a.top], UNDER);
         for (x, label) in [
@@ -569,6 +577,18 @@ impl Canvas<'_> {
                         spec,
                     })
                 };
+                if share && row.provenance == Provenance::Verified {
+                    self.chip(
+                        m,
+                        [a.end() - 282., cy - height / 2., 91., height],
+                        Action::CopyLink(crate::link::Share::Row {
+                            generation: r.generation,
+                            index: i as u8,
+                        }),
+                        "Copy link",
+                        false,
+                    );
+                }
                 self.chip(
                     m,
                     [a.end() - 186., cy - height / 2., 71., height],

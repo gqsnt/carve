@@ -312,7 +312,7 @@ pub trait Backend: Send {
     fn finish_verification(
         &mut self,
         _id: RecordId,
-        _failure: Option<&str>,
+        _proof: Result<ProofReport, &str>,
     ) -> Result<authority::VerificationOutcome> {
         anyhow::bail!("no verification backend")
     }

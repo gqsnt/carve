@@ -146,6 +146,8 @@ impl ServerRuntime {
         let counters = service.map(|s| s.counters());
         let empty = carve_db::Counters::default();
         let c = counters.as_deref().unwrap_or(&empty);
+        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |v| v.as_secs());
+        verifier_metrics(out, c, now);
         for (name, value) in [
             (
                 "storage_alive",
@@ -176,6 +178,68 @@ impl ServerRuntime {
         ] {
             let _ = writeln!(out, "carve_{name} {value}");
         }
+    }
+}
+
+/// Cumulative worker time excludes time waiting on the storage mailbox.
+fn verifier_metrics(out: &mut String, c: &carve_db::Counters, now: u64) {
+    use std::fmt::Write;
+    let since = c.pending_since.load(Relaxed);
+    let age = if since == 0 {
+        0
+    } else {
+        now.saturating_sub(since)
+    };
+    for (name, value) in [
+        ("commands_total", c.commands.load(Relaxed)),
+        ("deferred_total", c.deferred.load(Relaxed)),
+        ("oldest_pending_secs", age),
+    ] {
+        let _ = writeln!(out, "carve_verifier_{name} {value}");
+    }
+    for (name, elapsed) in [("live", &c.live_ns), ("backfill", &c.backfill_ns)] {
+        let ms = elapsed.load(Relaxed) as f64 / 1e6;
+        let _ = writeln!(out, "carve_verifier_{name}_duration_ms {ms:.6}");
+    }
+    for (scope, value) in [
+        ("wr", &c.candidates_wr),
+        ("top_n", &c.candidates_top_n),
+        ("pb", &c.candidates_pb),
+    ] {
+        let _ = writeln!(
+            out,
+            "carve_verifier_candidates_total{{scope=\"{scope}\"}} {}",
+            value.load(Relaxed)
+        );
+    }
+}
+
+#[test]
+fn verifier_observations_keep_time_units_and_scope_labels() {
+    let c = carve_db::Counters::default();
+    c.pending_since.store(77, Relaxed);
+    c.live_ns.store(1_500_001, Relaxed);
+    c.backfill_ns.store(2_000, Relaxed);
+    c.commands.store(2050, Relaxed);
+    c.candidates_top_n.store(3, Relaxed);
+    c.deferred.store(2, Relaxed);
+    let mut out = String::new();
+    verifier_metrics(&mut out, &c, 89);
+    for line in [
+        "commands_total 2050",
+        "oldest_pending_secs 12",
+        "deferred_total 2",
+        "live_duration_ms 1.500001",
+        "backfill_duration_ms 0.002000",
+        "candidates_total{scope=\"wr\"} 0",
+        "candidates_total{scope=\"top_n\"} 3",
+        "candidates_total{scope=\"pb\"} 0",
+    ] {
+        assert!(
+            out.lines()
+                .any(|entry| entry == format!("carve_verifier_{line}")),
+            "{out}"
+        );
     }
 }
 

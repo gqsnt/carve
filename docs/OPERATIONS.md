@@ -53,6 +53,8 @@ into the corresponding tables in the template. The metrics path is optional.
 
 ```toml
 [verifier]
+scope = "top10"
+top_n = 10
 max_depth = 32
 max_bytes_mb = 64
 max_per_principal = 2
@@ -77,6 +79,13 @@ when ghosts are required. A ranked Hub rejects disabled input retention
 or WR verification. Each attempt pins the selected rules and course.
 The Hub and replay worker check rounding, subnormals and both shipped
 movement traces before accepting work.
+
+Both ranked templates verify the top ten. Older configs that omit
+`scope` keep WR-only verification. Set `scope = "wr"` for that policy,
+or `scope = "all_pbs"` to verify every improved personal best. Only
+`"top10"` takes the optional `top_n` (1–1024, default 10). All policies
+verify a new WR. Use the same policy for each writer and for `--manage`
+on a shared realm. An earlier tie keeps its position.
 
 For a new run the map-specific TOML velocity takes precedence over
 `--max-velocity` or the explicit base physics setting. These override the
@@ -108,6 +117,23 @@ A ban, invalid proof or over-limit attempt can reject a record after its
 player has disconnected. These are normal rejections. They leave healthy
 records in the batch eligible to commit and permit exit status 0. Storage
 or I/O failures during drain still cause a nonzero exit.
+
+## Admission and replay inspection
+
+Each loaded world reports one `map_compat` line after collision compilation
+and course selection. It counts tracks, main stages (zero for a linear
+course), bonuses, missing destinations, landmarks and filters, unsupported
+triggers, and malformed, unsupported or unresolved outputs. Investigate
+warnings on the intended route. A warning alone never rejects a map.
+
+To inspect the inputs of a retained run, use
+`carve-lab verify-run --immutable practice.sqlite 1 --csv run-1.csv`.
+A standalone proof also works with `verify-run map.bsp run.cin [props.cvp] --csv run.csv`.
+The destination must be new. After verification the first four comment lines
+give the simulation version, course and board rules digests, and SHA-256 of
+the complete CIN1 file. Rows start at applied command zero, including any
+pre-start commands. Yaw deltas use the previous command and wrap to
+[−180, 180) degrees, with zero on the first row. Buttons are decimal masks.
 
 ## Pending proof recovery
 
@@ -149,7 +175,15 @@ No console or test features are required.
   `carve_storage_alive 1`. A zero indicates a stopped shared worker.
 * Watch `carve_verifier_in_flight`, `carve_verifier_queued` and
   `carve_verifier_pending_backfill` alongside verification and rejection
-  totals. Pending depth is refreshed during backfill scans.
+  totals. `carve_verifier_oldest_pending_secs` and depth refresh on
+  backfill scans. `carve_verifier_deferred_total` counts capacity and
+  infrastructure deferrals separately from rejections.
+* `carve_verifier_candidates_total` splits live work by `scope`
+  (`wr`, `top_n`, `pb`). Each candidate counts once, with WR taking
+  precedence. `carve_verifier_commands_total` counts successfully
+  replayed applied commands, including pre-start input. The cumulative
+  `carve_verifier_live_duration_ms` and `carve_verifier_backfill_duration_ms`
+  include failed attempts and exclude queue waits.
 * `carve_hub_utilization_permille` sums each populated world's mean tick
   body cost over its last 32 releases divided by its own tick interval.
   Above 850 the Hub sheds avatar and ghost traffic across worlds.

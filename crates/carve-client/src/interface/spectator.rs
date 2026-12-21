@@ -410,3 +410,85 @@ fn live_focus_and_keyboard_playback_without_a_transport() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn record_link_uses_published_finish_and_seeks_after_archive_metadata() -> anyhow::Result<()> {
+    use crate::{
+        game::Game,
+        interface::Interface,
+        link::{Link, Route},
+    };
+    use anyhow::{Context, ensure};
+    use carve_sim::UserCmd;
+    use std::time::{Duration, Instant};
+    let mut g = Game::local(
+        crate::test_level::cinema(carve_db::Sqlite::memory()?)?,
+        Default::default(),
+    )?;
+    let mut ui = Interface::default();
+    let start = Instant::now();
+    for _ in 0..265 {
+        g.step(UserCmd {
+            forward: 400.,
+            buttons: buttons::FORWARD,
+            ..Default::default()
+        })?;
+    }
+    while g
+        .run_status()
+        .and_then(|s| s.completion)
+        .and_then(|c| c.outcome)
+        .is_none()
+    {
+        ensure!(
+            start.elapsed() < Duration::from_secs(8),
+            "missing durable receipt"
+        );
+        g.step(UserCmd::default())?;
+        std::thread::yield_now();
+    }
+    let serial = g
+        .run_status()
+        .and_then(|s| s.completion)
+        .context("completion")?
+        .serial;
+    let key = crate::link::Share::Finish(serial);
+    assert!(g.enqueue(&format!("!top link {key}")));
+    g.step(UserCmd::default())?;
+    let mut last = None;
+    let mut found = false;
+    while let Some(event) = g.notice_after(last) {
+        last = Some(event.line.id);
+        if event.line.text.as_str() == format!("Record link {key} #1") {
+            assert_eq!(event.tone, carve_net::NoticeTone::Reply);
+            found = true;
+        }
+    }
+    assert!(found, "finish link missing");
+    let link = Link::parse("carve://v1/record/localhost:4000/1/78")?;
+    let Route::Record { id, tick } = link.route else {
+        anyhow::bail!("route")
+    };
+    ui.watch_record(&mut g, id, tick)?;
+    // No watch metadata yet. The initial spec command must go first.
+    ui.reconcile_camera(&mut g);
+    assert!(ui.watch_request.is_some());
+    while ui.watch_request.is_some() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(8),
+            "record link timed out"
+        );
+        g.step(UserCmd::default())?;
+        ui.update(&g, Duration::ZERO);
+        ui.reconcile_camera(&mut g);
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        g.watch_meta().context("archive")?.selector,
+        carve_net::watch::Selector::Archive
+    );
+    g.step(UserCmd::default())?;
+    let current = g.view.playback.context("missing requested replay")?.tick;
+    assert!((78..=79).contains(&current), "seek landed at {current}");
+    Ok(())
+}

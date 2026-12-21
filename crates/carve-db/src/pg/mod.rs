@@ -17,6 +17,7 @@ pub(super) struct PgStore {
     listener: Option<Client>,
     blobs: Option<FileBlobStore>,
     sanction_key: Option<authority::SanctionKey>,
+    pub(super) verify_scope: VerifyScope,
     catalog: Vec<String>,
     reconcile: Instant,
     retry: Instant,
@@ -220,6 +221,7 @@ impl PgStore {
             listener,
             blobs,
             sanction_key,
+            verify_scope: VerifyScope::Wr,
             catalog,
             reconcile: Instant::now(),
             retry: Instant::now(),
@@ -286,10 +288,10 @@ impl Engine for PgStore {
     fn finish_verification(
         &mut self,
         id: RecordId,
-        failure: Option<&str>,
+        proof: Result<ProofReport, &str>,
     ) -> Result<authority::VerificationOutcome> {
         let mut tx = transaction(&mut self.sql)?;
-        let outcome = authority::Tx::Pg(&mut tx).finish_verification(id, failure)?;
+        let outcome = authority::Tx::Pg(&mut tx).finish_verification(id, proof)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -473,7 +475,7 @@ impl Engine for PgStore {
         reason: &str,
     ) -> Result<()> {
         let mut tx = transaction(&mut self.sql)?;
-        authority::Tx::Pg(&mut tx).review(id, actor, status, reason)?;
+        authority::Tx::Pg(&mut tx).review(id, actor, status, reason, self.verify_scope)?;
         tx.commit()?;
         Ok(())
     }

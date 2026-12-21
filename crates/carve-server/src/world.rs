@@ -153,6 +153,8 @@ impl World {
         )?;
         host.set_playback_map(arena.clone());
         host.start_writer()?;
+        // Shared by local play, Hub startup, rotations and lazy rooms.
+        eprintln!("{}", arena.compatibility(host.courses()));
         Ok(Self {
             world_epoch: 1,
             #[cfg(feature = "experimental-extensions")]
@@ -490,6 +492,9 @@ impl World {
             }
             Action::Style if arg.is_empty() => {
                 return self.open_sheet(id, Kind::Styles, 1, None, Text::new());
+            }
+            Action::Top if f.replays && arg.starts_with("link ") => {
+                return self.share_record(id, &arg[5..]);
             }
             Action::WorldRecord | Action::Top if f.zones && arg.is_empty() => {
                 return self.open_sheet(id, Kind::Records, 1, None, Text::new());

@@ -12,6 +12,7 @@ const SPEC: f32 = 47.;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScoreAction {
     Spec(SessionId),
+    CopyFinish(u64),
     Follow,
     Vote {
         election_id: u32,

@@ -475,6 +475,9 @@ impl PreparedScene {
     ) -> Result<Play> {
         o.progress.phase(crate::loading::Phase::Joining);
         let mut scene = self;
+        let link = o
+            .link
+            .filter(|l| prior.is_none() && o.connect.is_some() && l.address.literal() == o.connect);
         let game = if let Some(address) = o.connect {
             let fresh = if prior.is_none() { o.ticket()? } else { None };
             let ticket = prior.map_or(fresh.as_ref(), carve_net::auth::Resume::ticket);
@@ -502,12 +505,7 @@ impl PreparedScene {
                     "Server changed level during connection"
                 );
             }
-            if prior.is_none()
-                && let Some(action) = o
-                    .link
-                    .filter(|l| l.address.literal() == Some(address))
-                    .and_then(|l| l.navigation())
-            {
+            if let Some(action) = link.and_then(|l| l.navigation()) {
                 remote.navigate(action)?;
             }
             if remote.status().is_none() {
@@ -524,7 +522,11 @@ impl PreparedScene {
                 .context("missing prepared practice server")?;
             Game::local(Local::new(server, &o.name)?, o.binds.clone())?
         };
-        scene.build(o, game)
+        let mut play = scene.build(o, game)?;
+        if let Some(crate::link::Route::Record { id, tick }) = link.map(|l| l.route) {
+            play.ui.watch_record(&mut play.game, id, tick)?;
+        }
+        Ok(play)
     }
     fn enter(self, o: &Options, remote: Remote, commit: Instant) -> Result<Play> {
         let game = Game::remote(self.arena.clone(), remote, o.binds.clone());

@@ -65,13 +65,20 @@ impl MapDetails {
             return;
         }
         let text = format!("{}.bsp\n{}", self.issue.map, self.technical);
+        self.copy = CopyState::begin(text);
+    }
+}
+
+impl CopyState {
+    fn begin(text: String) -> Self {
         let (send, recv) = mpsc::sync_channel(1);
-        self.copy = if std::thread::Builder::new()
+        let for_worker = text.clone();
+        if std::thread::Builder::new()
             .name("carve-copy".into())
             .spawn(move || {
-                let copied = clipboard(&text);
+                let copied = clipboard(&for_worker);
                 if !copied {
-                    eprintln!("{text}");
+                    eprintln!("{for_worker}");
                 }
                 let _ = send.send(copied);
             })
@@ -79,13 +86,113 @@ impl MapDetails {
         {
             CopyState::Copying(recv)
         } else {
-            eprintln!("{}.bsp\n{}", self.issue.map, self.technical);
+            eprintln!("{text}");
             CopyState::Logged
-        };
+        }
     }
 }
 
-// Fixed executables and arguments. Only the child's stdin receives map data.
+pub(super) struct ShareRequest {
+    address: std::net::SocketAddr,
+    world: u32,
+    tick: Option<u32>,
+    prefix: String,
+    sent: Instant,
+    seen: Option<u32>,
+}
+impl ShareRequest {
+    // A reply can provide a positive record number only. Even a malicious
+    // Hub cannot supply the scheme, address, tick or free-form clipboard text.
+    fn resolve(&self, event: &carve_net::ordered::Event) -> Option<Link> {
+        if event.tone != carve_net::NoticeTone::Reply {
+            return None;
+        }
+        let value = event.line.text.strip_prefix(&self.prefix)?;
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let id: i64 = value.parse().ok()?;
+        (id > 0).then_some(Link {
+            address: crate::link::Endpoint::Ip(self.address),
+            route: crate::link::Route::Record {
+                id,
+                tick: self.tick,
+            },
+        })
+    }
+}
+
+impl Lobby {
+    pub fn copy_record(
+        &mut self,
+        game: &mut crate::game::Game,
+        target: crate::link::Share,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        let address = self
+            .options
+            .connect
+            .context("Local replay has no Hub address")?;
+        ensure!(game.server_info().is_some(), "Not connected");
+        ensure!(
+            !matches!(self.live.copying, CopyState::Copying(_)),
+            "Clipboard is busy"
+        );
+        let mut seen = None;
+        while let Some(event) = game.notice_after(seen) {
+            seen = Some(event.line.id)
+        }
+        ensure!(
+            game.enqueue(&format!("!top link {target}")),
+            "Command queue is full"
+        );
+        self.live.share = Some(ShareRequest {
+            address,
+            world: game.view.world_epoch,
+            tick: match target {
+                crate::link::Share::Watch { tick, .. } => Some(tick),
+                _ => None,
+            },
+            prefix: format!("Record link {target} #"),
+            sent: Instant::now(),
+            seen,
+        });
+        self.message("Requesting replay link…");
+        Ok(())
+    }
+
+    pub fn poll_record(&mut self, game: &crate::game::Game) -> Option<&'static str> {
+        if let CopyState::Copying(receiver) = &self.live.copying {
+            let result = match receiver.try_recv() {
+                Ok(true) => "Replay link copied",
+                Ok(false) => "No clipboard available. Replay link printed to the log.",
+                Err(TryRecvError::Disconnected) => "Clipboard unavailable",
+                Err(TryRecvError::Empty) => return None,
+            };
+            self.live.copying = CopyState::Idle;
+            return Some(result);
+        }
+        let request = self.live.share.as_mut()?;
+        if request.sent.elapsed() >= std::time::Duration::from_secs(5)
+            || request.world != game.view.world_epoch
+            || self.options.connect != Some(request.address)
+        {
+            self.live.share = None;
+            return Some("Replay link unavailable. Refresh and try again.");
+        }
+        while let Some(event) = game.notice_after(request.seen) {
+            request.seen = Some(event.line.id);
+            if let Some(link) = request.resolve(&event) {
+                self.live.share = None;
+                self.live.copying = CopyState::begin(link.to_string());
+                break;
+            }
+        }
+        None
+    }
+}
+
+// Fixed executables and arguments. Only the child's stdin receives the text.
 fn clipboard(text: &str) -> bool {
     let helpers: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
         &[("pbcopy", &[])]

@@ -734,6 +734,13 @@ impl Session {
             self.lobby.poll();
         }
         if let Screen::Game(play) = &mut self.screen {
+            if let Some(result) = self.lobby.poll_record(&play.game) {
+                if play.paused() {
+                    self.lobby.message(result);
+                } else {
+                    play.ui.message(result);
+                }
+            }
             if play.paused() {
                 play.advance_menu(&mut self.lobby);
             }

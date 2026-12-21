@@ -22,6 +22,44 @@ pub struct Arena {
 }
 
 impl Arena {
+    /// Called only after compilation and course selection, including saved
+    /// zones. Community entity warnings are diagnostic, never admission gates.
+    pub fn compatibility(&self, courses: &carve_plugins::courses::Courses) -> String {
+        let s = &self.map.stats;
+        let c = &self.map.collision.stats;
+        let stages = courses
+            .track(0)
+            .map_or(0, |course| usize::from(course.stages));
+        let bonuses = courses.tracks.iter().filter(|t| t.track != 0).count();
+        let warning = s.missing_destinations
+            | s.missing_landmarks
+            | s.unsupported_triggers
+            | s.unsupported_outputs
+            | s.malformed_outputs
+            | s.unresolved_outputs
+            | s.missing_filters
+            != 0;
+        format!(
+            "map_compat map={:?} collision=loaded brushes={} displacements={} props={} tracks={} stages={} bonuses={} \
+             missing_destinations={} missing_landmarks={} missing_filters={} unsupported_triggers={} unsupported_outputs={} \
+             malformed_outputs={} unresolved_outputs={} warning={warning}",
+            self.name,
+            c.solid_brushes,
+            c.grids,
+            c.prop_hulls,
+            courses.tracks.len(),
+            stages + usize::from(stages != 0),
+            bonuses,
+            s.missing_destinations,
+            s.missing_landmarks,
+            s.missing_filters,
+            s.unsupported_triggers,
+            s.unsupported_outputs,
+            s.malformed_outputs,
+            s.unresolved_outputs
+        )
+    }
+
     pub fn bytes(&self) -> u64 {
         (size_of::<Self>() + self.name.capacity() + self.map.heap_bytes()) as u64
     }

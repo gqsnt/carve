@@ -73,7 +73,7 @@ impl Plan {
                   (SELECT b.*,true mine FROM board b WHERE player=$10 ORDER BY elapsed_ns,id LIMIT 1)
                   UNION ALL (SELECT b.*,false FROM board b ORDER BY elapsed_ns,id LIMIT 1))
               SELECT l.*,p.display_name,
-                  NOT EXISTS(SELECT 1 FROM board WHERE elapsed_ns<=$8 LIMIT 1 OFFSET 9) qualifies
+                  (SELECT COUNT(*) FROM (SELECT 1 FROM board WHERE elapsed_ns<=$8 LIMIT $11) AS ranks) ahead
               FROM leaders l JOIN players p ON p.id=l.player")?,
             append: db.prepare("WITH attempt AS (
                   INSERT INTO runs(map,map_sha256,supplement_sha256,rules_sha256,track,stage,style,player,tick_ns,
@@ -90,6 +90,7 @@ impl Plan {
         db: &mut impl postgres::GenericClient,
         stmt: &postgres::Statement,
         run: Run,
+        limit: i64,
     ) -> Result<Vec<Row>> {
         let b = run.board;
         Ok(db.query(
@@ -105,6 +106,7 @@ impl Plan {
                 &i64::try_from(run.elapsed_ns)?,
                 &b.sim_version.name(),
                 &run.player.0,
+                &limit,
             ],
         )?)
     }
@@ -112,9 +114,9 @@ impl Plan {
         if force {
             return Ok((true, true));
         }
-        let rows = self.query(db, &self.hint, run)?;
+        let rows = self.query(db, &self.hint, run, 10)?;
         let row = rows.first().context("missing preflight")?;
-        Ok((row.try_get(0)?, row.try_get(1)?))
+        Ok((row.try_get(0)?, row.try_get::<_, i64>(1)? < 10))
     }
     pub fn insert(
         &self,
@@ -131,24 +133,25 @@ impl Plan {
         }
         let b = run.board;
         let elapsed = i64::try_from(run.elapsed_ns)?;
-        let (mut old, mut world, mut top) = (None, None, true);
-        for row in self.query(tx, &self.standings, run)? {
+        let (mut old, mut world, mut ahead) = (None, None, 0i64);
+        for row in self.query(tx, &self.standings, run, gate.count_limit())? {
             if row.try_get("mine")? {
                 old = Some(read(&row)?)
             } else {
                 world = Some(read(&row)?)
             }
-            top = row.try_get("qualifies")?;
+            ahead = row.try_get("ahead")?;
         }
         let improved = old
             .as_ref()
             .is_none_or(|r| run.elapsed_ns < r.run.elapsed_ns);
-        let mut media = media.select(improved, gate.retention(index), || Ok(top))?;
+        let mut media = media.select(improved, gate.retention(index), || Ok(ahead < 10))?;
         gate.pin(run, &mut media)?;
         let mut result = gate.result(
             index,
             outcome(run, RecordId(0), old.as_ref(), world.as_ref()),
             &media,
+            Some(ahead),
         )?;
         let improved = result.saved.is_some();
         let blob::Prepared {
@@ -195,9 +198,7 @@ impl Plan {
             )?
             .try_get(0)?,
         );
-        if result.pending_review {
-            gate.mark(&mut authority::Tx::Pg(tx), id)?;
-        }
+        gate.mark(&mut authority::Tx::Pg(tx), id, &result)?;
         for (i, s) in attempt.splits.iter().enumerate() {
             tx.execute(
                 &self.split,

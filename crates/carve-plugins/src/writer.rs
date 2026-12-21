@@ -264,8 +264,13 @@ impl Host {
             }
         };
         if outcome.pending_review {
+            let label = if outcome.previous_world_ns.is_none_or(|t| run.elapsed_ns < t) {
+                "WR candidate"
+            } else {
+                "PB candidate"
+            };
             r.notice(format_args!(
-                "WR candidate queued for verification  •  {}",
+                "{label} queued for verification  •  {}",
                 Time(run.elapsed_ns)
             ));
             return Ok(());

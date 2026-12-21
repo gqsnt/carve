@@ -317,6 +317,31 @@ impl World {
         )
     }
 
+    /// Resolve only a pinned row, the owner's published finish or the
+    /// current replay. Never turn display tokens or reports into links.
+    pub(super) fn share_record(&mut self, id: usize, args: &str) -> Result<()> {
+        let s = self.session_mut(id).context("Disconnected")?;
+        let (source, key) = args.split_once(' ').context("Missing replay reference")?;
+        let record = match source {
+            "finish" => s.runner.completion_record(key.parse()?),
+            "watch" => {
+                let epoch: u32 = key.parse()?;
+                s.runner
+                    .watched_replay()
+                    .filter(|_| !s.reviewing && s.runner.view_epoch == epoch)
+                    .map(|b| b.record.id)
+            }
+            _ => Some(
+                s.browse
+                    .resolve(source.parse()?, key.parse()?, s.runner.board())?,
+            ),
+        }
+        .filter(|id| id.0 > 0)
+        .context("Replay unavailable for sharing")?;
+        s.notice(format_args!("Record link {args} #{}", record.0));
+        Ok(())
+    }
+
     pub(crate) fn record_action(&mut self, id: usize, ask: Ask) -> Result<()> {
         use watch::Playback;
         let (generation, index, mode) = match ask {

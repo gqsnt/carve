@@ -287,6 +287,18 @@ pub struct Verification {
     pub checkpoints: u32,
 }
 
+impl Verification {
+    fn report(self) -> carve_db::ProofReport {
+        let [cadence, reversals, yaw_snap] = self.signals.flags;
+        carve_db::ProofReport {
+            commands: self.applied,
+            cadence,
+            reversals,
+            yaw_snap,
+        }
+    }
+}
+
 struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -354,8 +366,12 @@ pub fn applied_commands(map: &Map, bytes: &[u8]) -> Result<(Verification, Vec<Us
 }
 
 /// Replay only a storage-marked, previously admitted candidate. The
-/// course hash, run and split line are pinned independently of the LCL1.
-pub fn verify_pending(recording: &carve_db::archive::Recording, course: Hash) -> Result<()> {
+/// run and split line are pinned independently. Historical PBs use their
+/// stored board rules digest in place of a separate live course pin.
+pub fn verify_pending(
+    recording: &carve_db::archive::Recording,
+    pin: impl Into<carve_db::ProofPin>,
+) -> Result<carve_db::ProofReport> {
     let (level, _) = carve_bsp::collision::cooked::decode(&recording.revision)
         .context(carve_db::UnsupportedProof("unsupported map revision"))?;
     let map =
@@ -368,11 +384,15 @@ pub fn verify_pending(recording: &carve_db::archive::Recording, course: Hash) ->
         fields.run == recording.run
             && fields.run.player.0 > 0
             && fields.splits == recording.splits
-            && fields.manifest.course_sha256 == course,
+            && match pin.into() {
+                carve_db::ProofPin::Course(course) => fields.manifest.course_sha256 == course,
+                // header() recomputed board_rules from the decoded course
+                // and fields.run == recording.run checks the stored digest.
+                carve_db::ProofPin::Promoted => fields.run.board.rules == recording.run.board.rules,
+            },
         "pending attempt and proof disagree"
     );
-    replay_stream(&map, None, &mut reader, fields)?;
-    Ok(())
+    replay_stream(&map, None, &mut reader, fields).map(Verification::report)
 }
 pub fn verify(map: &Map, bytes: &[u8]) -> Result<Verification> {
     replay(map, None, bytes)
@@ -545,7 +565,7 @@ pub fn verify_submission(
     rules: &CertifiedRules,
     expected: ExpectedCourse,
     attempt: &carve_db::Submission,
-) -> Result<()> {
+) -> Result<carve_db::ProofReport> {
     let run = attempt.run;
     ensure!(
         rules.identity.allows(run.player) && rules.allows_style(run.board.style),
@@ -576,8 +596,7 @@ pub fn verify_submission(
             && fields.manifest.course_sha256 == expected.course_sha256,
         "attempt and proof disagree"
     );
-    replay_stream(map, None, &mut r, fields)?;
-    Ok(())
+    replay_stream(map, None, &mut r, fields).map(Verification::report)
 }
 
 fn replay(map: &Map, paired: Option<&Map>, bytes: &[u8]) -> Result<Verification> {

@@ -156,12 +156,12 @@ fn paused() -> (Verifier, Receiver<Ticket>, SyncSender<bool>) {
         );
         tx.send(row.ticket)?;
         ensure!(rx.lock().unwrap().recv_timeout(LIMIT)?, "tampered course");
-        Ok(())
+        Ok(ProofReport::default())
     });
     (verify, entered, release)
 }
 fn pass() -> Verifier {
-    Arc::new(|_| Ok(()))
+    Arc::new(|_| Ok(ProofReport::default()))
 }
 fn saved(reply: RecordReply) -> Result<Outcome> {
     reply.result.map_err(|e| anyhow::anyhow!("{e}"))
@@ -217,16 +217,16 @@ fn postgres_pending_backfill() -> Result<()> {
     exercise_pending(true, false)
 }
 
-fn scripted_recheck(r: &archive::Recording, course: Hash) -> Result<()> {
+fn scripted_recheck(r: &archive::Recording, course: ProofPin) -> Result<ProofReport> {
     ensure!(
-        course == [7; 32]
+        course == ProofPin::Course([7; 32])
             && !r.revision.is_empty()
             && blob::unpack_inputs(&r.data)? == b"LCL1 fixture"
             && r.splits.len() == 1,
         "incorrect retained proof"
     );
     ensure!(r.run.ticks != 70, "tampered course");
-    Ok(())
+    Ok(ProofReport::default())
 }
 #[cfg(feature = "postgres")]
 fn postgres_dsn() -> Result<String> {
@@ -806,7 +806,12 @@ fn exercise_deferred(pg: bool) -> Result<()> {
     };
     check_pending(true)?;
     let start = Instant::now();
-    let service = queue(&f.dir.0, pg, limits, Some(|_, _| Ok(())))?;
+    let service = queue(
+        &f.dir.0,
+        pg,
+        limits,
+        Some(|_, _| Ok(ProofReport::default())),
+    )?;
     check_backoff(&service, 0)?;
     check_pending(false)?;
     let mut world = service.world("trial", 42)?;
@@ -995,8 +1000,8 @@ fn erased_pending(pg: bool) -> Result<()> {
         pg,
         limits,
         Some(|_, course| {
-            assert_eq!(course, [7; 32]);
-            Ok(())
+            assert_eq!(course, ProofPin::Course([7; 32]));
+            Ok(ProofReport::default())
         }),
     )?;
     let start = Instant::now();
@@ -1074,10 +1079,10 @@ fn backfill_noop_after_staff_review_increments_neither_counter() -> Result<()> {
     static RELEASE: std::sync::OnceLock<std::sync::Barrier> = std::sync::OnceLock::new();
     ENTERED.get_or_init(|| std::sync::Barrier::new(2));
     RELEASE.get_or_init(|| std::sync::Barrier::new(2));
-    fn hold_backfill(_: &archive::Recording, _: Hash) -> Result<()> {
+    fn hold_backfill(_: &archive::Recording, _: ProofPin) -> Result<ProofReport> {
         ENTERED.get().unwrap().wait();
         RELEASE.get().unwrap().wait();
-        Ok(())
+        Ok(ProofReport::default())
     }
     drop((f.port, f.world, f.service));
     let service = queue(&f.dir.0, false, limits, Some(hold_backfill))?;
@@ -1099,3 +1104,6 @@ fn backfill_noop_after_staff_review_increments_neither_counter() -> Result<()> {
     assert_eq!(counters.errors.load(Acquire), 0);
     Ok(())
 }
+
+#[path = "verification/scopes.rs"]
+mod scopes;

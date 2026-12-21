@@ -240,6 +240,7 @@ impl Intent {
             | Self::Studio
             | Self::Ssj(_)
             | Self::Inspect(_)
+            | Self::CopyLink(_)
             | Self::Zones
             | Self::Console
             | Self::Settings

@@ -157,13 +157,24 @@ the global limit taking precedence. The live byte allowance is 1 through
 rotates across worlds, then across accounts within each world.
 
 When a live slot is unavailable, the publisher rechecks standings under
-the write lock. A still-winning attempt commits as `pending_review` with
+the write lock. An attempt still in scope commits as `pending_review` with
 `verified_carve` provenance, input and ghost references, split rows and
 the original packed revision. The same transaction records a system
-`verify_wr` audit event with the pinned course digest. The runner receives
+`verify_wr` audit event for a WR or `verify_run` for a scoped PB, with
+the pinned course digest. The runner receives
 a saved notice only after commit. Pending rows have no leaderboard entry.
 
-The Hub checks for backlog at startup and after overflow. It reads one
+Withdrawing a PB can expose an earlier personal best or move other
+players into a required standing. The same transaction holds newly
+promoted, unverified `verified_carve` runs with retained inputs.
+A `verify_run` marker with detail `promoted` selects the archived board
+rules digest, which binds the decoded course. Legacy rows remain eligible.
+Successful replays leave a `verified_run` audit entry with the command
+count and any cadence, reversal or yaw snap observations. These signals
+are informational and never disqualify an otherwise valid proof.
+
+The Hub checks for backlog at startup, after overflow and after leaderboard
+resets, including external moderation. It reads one
 marked recording at a time when the live lane and inbox are idle. Replay
 uses the retained simulation and proof. Publication checks eligibility
 again under the database lock. Success activates the attempt, rebuilds

@@ -15,10 +15,42 @@ impl std::fmt::Display for UnsupportedProof {
 }
 impl std::error::Error for UnsupportedProof {}
 
-pub type Recheck = fn(&archive::Recording, Hash) -> Result<()>;
+/// Live candidates have a separate course pin from their certified world.
+/// A promoted historical PB may predate those pins. Its stored board digest
+/// binds the archived course, physics, style and stage rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofPin {
+    Course(Hash),
+    Promoted,
+}
+impl From<Hash> for ProofPin {
+    fn from(value: Hash) -> Self {
+        Self::Course(value)
+    }
+}
+
+/// Informational observations from a successfully replayed command stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProofReport {
+    pub commands: u32,
+    pub cadence: u32,
+    pub reversals: u32,
+    pub yaw_snap: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerifyScope {
+    #[default]
+    Wr,
+    TopN(u16),
+    AllPbs,
+}
+
+pub type Recheck = fn(&archive::Recording, ProofPin) -> Result<ProofReport>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
+    pub scope: VerifyScope,
     pub max_depth: usize,
     pub max_bytes_mb: usize,
     pub max_per_principal: usize,
@@ -28,6 +60,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            scope: VerifyScope::Wr,
             max_depth: 32,
             max_bytes_mb: 64,
             max_per_principal: 2,
@@ -39,7 +72,8 @@ impl Default for Limits {
 impl Limits {
     pub fn validate(self) -> Result<()> {
         ensure!(
-            (1..=1024).contains(&self.max_depth)
+            !matches!(self.scope, VerifyScope::TopN(0 | 1025..))
+                && (1..=1024).contains(&self.max_depth)
                 && (1..=256).contains(&self.max_bytes_mb)
                 && (1..=1024).contains(&self.max_per_principal)
                 && (1..=1024).contains(&self.max_per_world)
@@ -68,7 +102,7 @@ pub(super) struct VerifyJob {
 
 pub(super) enum Job {
     Live(Box<VerifyJob>),
-    Backfill(RecordId, Hash, Box<archive::Recording>, Recheck),
+    Backfill(RecordId, ProofPin, Box<archive::Recording>, Recheck),
 }
 pub(super) struct VerifyDone {
     pub job: Job,
@@ -77,7 +111,7 @@ pub(super) struct VerifyDone {
 
 /// Only a completed replay has authority to reject a stored proof.
 pub(super) enum Verdict {
-    Proof(Result<()>),
+    Proof(Result<ProofReport>),
     Infrastructure(&'static str),
 }
 
@@ -160,7 +194,6 @@ impl Lane {
         limits.validate()?;
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let (ready, boot) = mpsc::sync_channel(1);
-        #[cfg(feature = "test-support")]
         let counters = metrics.clone();
         let inbox = mail.clone();
         thread::Builder::new()
@@ -181,6 +214,7 @@ impl Lane {
                         }
                     }
 
+                    let start = std::time::Instant::now();
                     let verdict = match catch_unwind(AssertUnwindSafe(|| match &job {
                         Job::Live(j) => (j.verifier)(&j.submission),
                         Job::Backfill(_, course, r, check) => check(r, *course),
@@ -188,11 +222,19 @@ impl Lane {
                         Ok(Err(e)) if e.is::<UnsupportedProof>() => {
                             Verdict::Infrastructure("unsupported proof or simulation")
                         }
-                        Ok(proof) => {
-                            Verdict::Proof(proof.context("world record verification failed"))
-                        }
+                        Ok(proof) => Verdict::Proof(proof.context("record verification failed")),
                         Err(_) => Verdict::Infrastructure("verifier panicked"),
                     };
+                    let duration = match &job {
+                        Job::Live(_) => &counters.live_ns,
+                        Job::Backfill(..) => &counters.backfill_ns,
+                    };
+                    duration.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if let Verdict::Proof(Ok(report)) = &verdict {
+                        counters
+                            .commands
+                            .fetch_add(u64::from(report.commands), Ordering::Relaxed);
+                    }
                     Inbox::verified(&inbox, VerifyDone { job, verdict });
                 }
             })?;
@@ -253,7 +295,13 @@ impl Lane {
             );
         }
     }
-    pub fn backfill(&mut self, id: RecordId, course: Hash, r: archive::Recording, check: Recheck) {
+    pub fn backfill(
+        &mut self,
+        id: RecordId,
+        course: ProofPin,
+        r: archive::Recording,
+        check: Recheck,
+    ) {
         self.in_flight = 1;
         self.send(Job::Backfill(id, course, Box::new(r), check));
         self.sample();

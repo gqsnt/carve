@@ -96,7 +96,9 @@ mod verify;
 pub use gate::{RecordGate, Verifier};
 use inbox::{Inbox, Mailbox, Next, ReceiverGuard};
 pub use service::StorageService;
-pub use verify::{Limits, MAX_RANKED_TICKS, Recheck, UnsupportedProof};
+pub use verify::{
+    Limits, MAX_RANKED_TICKS, ProofPin, ProofReport, Recheck, UnsupportedProof, VerifyScope,
+};
 type Delivery = Arc<Mutex<Updates>>;
 type Boot = Result<(MapId, Arc<Projection>)>;
 enum Message {
@@ -505,7 +507,7 @@ pub(crate) trait Engine: Send + 'static {
     fn finish_verification(
         &mut self,
         id: RecordId,
-        failure: Option<&str>,
+        proof: Result<ProofReport, &str>,
     ) -> Result<authority::VerificationOutcome>;
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media>;
     fn mount(&mut self, revision: Revision) -> Result<Option<Hash>>;
@@ -545,9 +547,9 @@ impl Engine for Box<dyn Store> {
     fn finish_verification(
         &mut self,
         id: RecordId,
-        failure: Option<&str>,
+        proof: Result<ProofReport, &str>,
     ) -> Result<authority::VerificationOutcome> {
-        self.as_mut().finish_verification(id, failure)
+        self.as_mut().finish_verification(id, proof)
     }
     fn media(&mut self, id: archive::MediaId) -> Result<archive::Media> {
         self.as_ref().read_media(id)
@@ -675,6 +677,14 @@ pub struct Counters {
     pub in_flight: AtomicU64,
     pub queued: AtomicU64,
     pub pending_backfill: AtomicU64,
+    pub pending_since: AtomicU64,
+    pub commands: AtomicU64,
+    pub live_ns: AtomicU64,
+    pub backfill_ns: AtomicU64,
+    pub candidates_wr: AtomicU64,
+    pub candidates_top_n: AtomicU64,
+    pub candidates_pb: AtomicU64,
+    pub deferred: AtomicU64,
     pub verified: AtomicU64,
     pub rejected: AtomicU64,
     #[cfg(feature = "test-support")]

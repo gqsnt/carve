@@ -38,6 +38,7 @@ pub enum Action {
     Confirm(bool),
     Details,
     CopyDetails,
+    CopyLink(crate::link::Share),
     Open(Page),
     Quit,
     Back,
@@ -846,6 +847,7 @@ impl Lobby {
         }
         match a {
             Action::Confirm(_) | Action::Details | Action::CopyDetails => {}
+            Action::CopyLink(target) => return Ok(Intent::CopyLink(target)),
             Action::Open(Page::Home) => self.open(Page::Home),
             Action::Open(Page::HubMaps) if self.live.current_hub => {
                 self.browse.channel = None;

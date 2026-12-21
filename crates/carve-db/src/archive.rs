@@ -406,25 +406,35 @@ pub(crate) const AUDIT_INDEX: &str =
 
 // A manual review has no automatic verification marker. Once a moderator
 // intervenes the original marker is spent, even if they later reopen review.
-pub(crate) const PENDING: &str = "SELECT r.id,d.body,COUNT(*) OVER () FROM audit_log a
+pub(crate) const PENDING: &str = "SELECT r.id,
+ CASE WHEN a.action='verify_run' AND d.body='promoted' THEN NULL ELSE d.body END,
+ COUNT(*) OVER (),MIN(a.created) OVER () FROM audit_log a
  JOIN audit_detail d ON d.event=a.id
- JOIN runs r ON r.id=CAST(CASE WHEN a.action='verify_wr' THEN substr(a.detail,5) END AS BIGINT)
- WHERE a.action='verify_wr' AND r.status='pending_review' AND r.provenance='verified_carve'
+ JOIN runs r ON r.id=CAST(CASE WHEN a.action IN ('verify_wr','verify_run') THEN substr(a.detail,5) END AS BIGINT)
+ WHERE a.actor=0 AND a.action IN ('verify_wr','verify_run') AND r.status='pending_review'
+ AND r.provenance='verified_carve' AND r.cin_sha256 IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM audit_log m WHERE m.id>a.id AND m.detail=a.detail
  AND m.action IN ('pending_review','active','invalidate','restored'))
  ORDER BY CASE WHEN r.id>$1 THEN 0 ELSE 1 END,r.id LIMIT 1";
-pub type PendingProof = (RecordId, Hash, u64, Recording);
+pub struct PendingProof {
+    pub id: RecordId,
+    pub pin: ProofPin,
+    pub count: u64,
+    pub oldest: u64,
+    pub recording: Recording,
+}
 impl Reader<'_> {
     pub(super) fn pending(&mut self, cursor: &mut i64) -> Result<Option<PendingProof>> {
-        let (id, hash, count, recording) = match self {
+        let (id, hash, count, oldest, recording) = match self {
             Self::Sqlite(db) => {
-                let Some((id, hash, count)) = db
+                let Some((id, hash, count, oldest)) = db
                     .db
                     .query_row(PENDING, [*cursor], |r| {
                         Ok((
                             RecordId(r.get(0)?),
-                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(1)?,
                             r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
                         ))
                     })
                     .optional()?
@@ -438,6 +448,7 @@ impl Reader<'_> {
                     id,
                     hash,
                     count,
+                    oldest,
                     Recording {
                         run,
                         splits,
@@ -455,17 +466,23 @@ impl Reader<'_> {
                 *cursor = id.0;
                 (
                     id,
-                    row.try_get::<_, String>(1)?,
+                    row.try_get::<_, Option<String>>(1)?,
                     row.try_get::<_, i64>(2)?,
+                    row.try_get::<_, i64>(3)?,
                     pg_recording(*sql, store, id)?,
                 )
             }
         };
-        Ok(Some((
+        let pin = match hash {
+            None => ProofPin::Promoted,
+            Some(hash) => ProofPin::Course(blob::parse_hash(&hash)?),
+        };
+        Ok(Some(PendingProof {
             id,
-            blob::parse_hash(&hash)?,
-            count.try_into()?,
+            pin,
+            count: count.try_into()?,
+            oldest: oldest.try_into()?,
             recording,
-        )))
+        }))
     }
 }

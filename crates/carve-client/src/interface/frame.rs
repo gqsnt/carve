@@ -92,6 +92,9 @@ impl Interface {
         let overtime = game.view.hud.map_timer.kind == MapTimerKind::Overtime;
         let result = match action {
             ScoreAction::Spec(id) => return Intent::Navigate(Navigate::Watch(id)),
+            ScoreAction::CopyFinish(serial) => {
+                return Intent::CopyLink(crate::link::Share::Finish(serial));
+            }
             ScoreAction::Follow => {
                 if !overtime {
                     return Intent::None;

@@ -371,3 +371,68 @@ fn six_private_comparisons_and_saves_follow_the_paused_camera_over_udp() -> Resu
     assert!(r.comparisons(1.).iter().all(Option::is_none));
     Ok(())
 }
+
+#[test]
+fn record_links_resolve_pinned_rows_finish_and_watch_over_udp() -> Result<()> {
+    let (_f, mut cfg) = fleet()?;
+    let issuer = auth::Issuer::generate()?;
+    cfg.auth.issuer = issuer.public_key();
+    let mut hub = RuntimeHarness::bind(cfg.prepare(None, None)?)?;
+    let mut r = connect_with(
+        &mut hub,
+        0,
+        "tester",
+        None,
+        Some(&ticket(&issuer, 619, "tester")?),
+    )?;
+    run_to_finish(&mut hub, &mut r, 400.)?;
+    pump(&mut hub, &mut r, 12, None)?;
+    let serial = r
+        .run_status()
+        .and_then(|s| s.completion)
+        .context("finish")?
+        .serial;
+    let current = r.info.map;
+    let Page::Records(page) = ask(&mut hub, &mut r, 1, records(current))? else {
+        anyhow::bail!("current board")
+    };
+    let resolve = |hub: &mut RuntimeHarness, r: &mut Remote, selection: String| -> Result<i64> {
+        let mut seen = r.events().latest().map(|e| e.line.id);
+        pump(hub, r, 12, Some(&format!("!top link {selection}")))?;
+        while let Some(e) = r.events().after(seen) {
+            seen = Some(e.line.id);
+            if let Some(id) = e
+                .line
+                .text
+                .strip_prefix(&format!("Record link {selection} #"))
+            {
+                assert_eq!(e.tone, carve_net::NoticeTone::Reply);
+                return Ok(id.parse()?);
+            }
+        }
+        anyhow::bail!("missing record reply for {selection}")
+    };
+    let id = resolve(&mut hub, &mut r, format!("finish {serial}"))?;
+    assert!(id > 0);
+    assert_eq!(
+        id,
+        resolve(&mut hub, &mut r, format!("{} 0", page.generation))?
+    );
+    assert!(r.view().playback.is_none());
+    let Page::Records(next) = ask(&mut hub, &mut r, 2, records(current))? else {
+        anyhow::bail!("new board")
+    };
+    assert_ne!(page.generation, next.generation);
+    assert!(resolve(&mut hub, &mut r, format!("{} 0", page.generation)).is_err());
+    pump(&mut hub, &mut r, 12, Some(&format!("!spec record {id}")))?;
+    let start = Instant::now();
+    while r.watch_meta().is_none_or(|m| !m.matches(&r.view())) {
+        ensure!(start.elapsed() < seconds(5), "missing archive");
+        pump(&mut hub, &mut r, 1, None)?;
+        thread::sleep(Duration::from_millis(1));
+    }
+    let epoch = r.view().view_epoch;
+    assert_eq!(id, resolve(&mut hub, &mut r, format!("watch {epoch}"))?);
+    assert!(resolve(&mut hub, &mut r, format!("watch {}", epoch.wrapping_add(1))).is_err());
+    Ok(())
+}

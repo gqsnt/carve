@@ -62,6 +62,7 @@ impl StorageService {
             recheck,
             move || {
                 let mut store = Sqlite::open(path)?.with_sanction_key(key);
+                store.verify_scope = limits.scope;
                 store.install_catalog(&names)?;
                 Ok(Box::new(store) as Box<dyn Store>)
             },
@@ -95,7 +96,11 @@ impl StorageService {
             Duration::ZERO,
             limits,
             recheck,
-            move || pg::PgStore::open(dsn, Some(blobs), catalog, key),
+            move || {
+                let mut store = pg::PgStore::open(dsn, Some(blobs), catalog, key)?;
+                store.verify_scope = limits.scope;
+                Ok(store)
+            },
         )
     }
     /// Metadata-only operator access. Open the same administrative port
@@ -415,7 +420,10 @@ impl<D: Engine> Worker<D> {
                 high = high.max(epoch);
                 let map = MapId(key);
                 match scope {
-                    SCORES | RESET => *scores.entry(map).or_default() |= scope == RESET,
+                    SCORES | RESET => {
+                        *scores.entry(map).or_default() |= scope == RESET;
+                        self.lane.scan |= scope == RESET;
+                    }
                     RULES if self.active(map) => {
                         self.load(&mut next, Refresh::Rules(map))?;
                         let r = scoped.entry(map).or_default();
@@ -622,12 +630,18 @@ impl<D: Engine> Worker<D> {
                     continue;
                 }
                 if let Err(e) = &answer
-                    && let Some(&gate::Replay(i)) = e.downcast_ref()
+                    && let Some(&gate::Replay(i, kind)) = e.downcast_ref()
                     && let Some(verifier) = chunk.get(i).and_then(|r| r.verifier.clone())
                 {
                     // The transaction has rolled back. Hand off this row
                     // without blocking and retry only the remaining rows
                     // in original order. Keep the original credit and ticket.
+                    let count = match kind {
+                        gate::Candidate::Wr => &self.counters.candidates_wr,
+                        gate::Candidate::TopN => &self.counters.candidates_top_n,
+                        gate::Candidate::Pb => &self.counters.candidates_pb,
+                    };
+                    count.fetch_add(1, Ordering::Relaxed);
                     let job = verify::VerifyJob {
                         world_id: id,
                         mounted,
@@ -636,6 +650,7 @@ impl<D: Engine> Worker<D> {
                         verifier,
                     };
                     if let Some(job) = self.lane.submit(job) {
+                        self.counters.deferred.fetch_add(1, Ordering::Relaxed);
                         let row = &job.submission;
                         let result = self.pending(row, mounted, mail);
                         update |= result
@@ -680,6 +695,7 @@ impl<D: Engine> Worker<D> {
         gate: RecordGate<'_>,
         mail: &Mailbox,
     ) -> Result<Vec<Outcome>> {
+        let gate = gate.scoped(self.lane.limits.scope);
         let result = self.db.commit(rows, gate, &mut |db| {
             self.counters.retries.fetch_add(1, Ordering::Relaxed);
             for _ in 0..8 {
@@ -709,9 +725,15 @@ impl<D: Engine> Worker<D> {
             mail,
         )?;
         if rows.iter().any(|r| r.pending_review) {
-            self.counters
+            if self
+                .counters
                 .pending_backfill
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(1, Ordering::Relaxed)
+                == 0
+            {
+                let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |v| v.as_secs());
+                self.counters.pending_since.store(now, Ordering::Relaxed);
+            }
             self.lane.scan = true;
         }
         Ok(rows)
@@ -729,6 +751,7 @@ impl<D: Engine> Worker<D> {
         let verdict = match done.verdict {
             verify::Verdict::Proof(proof) => Some(proof),
             verify::Verdict::Infrastructure(message) => {
+                self.counters.deferred.fetch_add(1, Ordering::Relaxed);
                 self.counters.errors.fetch_add(1, Ordering::Relaxed);
                 eprintln!("verification deferred: {message}");
                 None
@@ -741,10 +764,10 @@ impl<D: Engine> Worker<D> {
                     self.lane.defer_scan();
                     return;
                 };
-                let failure = proof.err().map(|e| format!("{e:#}"));
+                let result = proof.map_err(|e| format!("{e:#}"));
                 if let Err(e) = self
                     .db
-                    .finish_verification(id, failure.as_deref())
+                    .finish_verification(id, result.as_ref().copied().map_err(String::as_str))
                     .inspect(|outcome| match outcome {
                         authority::VerificationOutcome::Verified => self.count_proof(true),
                         authority::VerificationOutcome::Invalidated => self.count_proof(false),
@@ -754,6 +777,7 @@ impl<D: Engine> Worker<D> {
                 {
                     self.lane.defer_scan();
                     self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                    self.counters.deferred.fetch_add(1, Ordering::Relaxed);
                     eprintln!("pending verification publication {e:#}");
                 }
                 return;
@@ -777,10 +801,10 @@ impl<D: Engine> Worker<D> {
         let results = world.results.clone();
         let result = if let Some(proof) = verdict {
             self.count_proof(proof.is_ok());
-            proof.context(gate::Rejected(0)).and_then(|()| {
+            proof.context(gate::Rejected(0)).and_then(|report| {
                 self.commit(
                     std::slice::from_ref(&submission),
-                    RecordGate::verified(&submission).mounted(mounted),
+                    RecordGate::verified(&submission, report).mounted(mounted),
                     mail,
                 )
             })
@@ -891,19 +915,24 @@ impl<D: Engine> Worker<D> {
                     && Instant::now() >= self.lane.rescan
                 {
                     match self.db.pending_proof(&mut pending_cursor) {
-                        Ok(Some((id, hash, count, r))) => {
+                        Ok(Some(p)) => {
                             self.counters
                                 .pending_backfill
-                                .store(count, Ordering::Relaxed);
-                            self.lane.backfill(id, hash, r, check);
+                                .store(p.count, Ordering::Relaxed);
+                            self.counters
+                                .pending_since
+                                .store(p.oldest, Ordering::Relaxed);
+                            self.lane.backfill(p.id, p.pin, p.recording, check);
                         }
                         Ok(None) => {
                             self.lane.scan = false;
                             self.counters.pending_backfill.store(0, Ordering::Relaxed);
+                            self.counters.pending_since.store(0, Ordering::Relaxed);
                         }
                         Err(e) => {
                             self.counters.errors.fetch_add(1, Ordering::Relaxed);
                             self.lane.defer_scan();
+                            self.counters.deferred.fetch_add(1, Ordering::Relaxed);
                             eprintln!("pending verification read {e:#}");
                         }
                     }

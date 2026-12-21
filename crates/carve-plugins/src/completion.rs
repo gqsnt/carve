@@ -29,7 +29,7 @@ pub struct Completion {
 pub(super) struct Results {
     serial: u64,
     latest: Option<Completion>,
-    awaiting_rank: Option<RecordId>,
+    record: Option<RecordId>,
     // A DB refresh can also precede the writer ticket.
     published: Option<(RecordId, (u32, u32))>,
 }
@@ -37,14 +37,14 @@ pub(super) struct Results {
 impl Results {
     pub fn clear(&mut self) {
         self.latest = None;
-        self.awaiting_rank = None;
+        self.record = None;
     }
 
     fn set(&mut self, mut result: Completion) {
         self.serial = self.serial.wrapping_add(1).max(1);
         result.serial = self.serial;
         self.latest = Some(result);
-        self.awaiting_rank = None;
+        self.record = None;
     }
 
     pub fn confirm(&mut self, outcome: Outcome) {
@@ -65,7 +65,7 @@ impl Results {
             TimerEdge::Finish
         });
         if let Some(record) = outcome.saved {
-            self.awaiting_rank = Some(record);
+            self.record = Some(record);
             f.rank = None;
             if let Some((id, rank)) = self.published {
                 self.rank(id, rank);
@@ -75,12 +75,12 @@ impl Results {
 
     pub fn rank(&mut self, id: RecordId, rank: (u32, u32)) {
         self.published = Some((id, rank));
-        if self.awaiting_rank == Some(id)
+        if self.record == Some(id)
             && let Some(f) = &mut self.latest
+            && f.rank.is_none()
         {
             f.rank = Some(rank);
             f.rank_gain = gain(f.launch_rank, rank);
-            self.awaiting_rank = None;
         }
     }
 }
@@ -92,6 +92,13 @@ pub(super) fn gain(launch: Option<(u32, u32)>, rank: (u32, u32)) -> Option<i32> 
 impl Runner {
     pub fn completion(&self) -> Option<Completion> {
         self.standing.results.latest
+    }
+    /// Only a published PB has an archive identity. The crossing serial
+    /// keeps a stale finish card from selecting a later attempt.
+    pub fn completion_record(&self, serial: u64) -> Option<RecordId> {
+        self.completion()
+            .filter(|f| f.serial == serial && !f.practice)?;
+        self.standing.results.record
     }
     pub fn in_start(&self) -> bool {
         self.core.timer.in_start

@@ -76,6 +76,7 @@ pub enum Intent {
     Command(SessionCommand),
     Ssj(crate::config::SsjCommand),
     Inspect(InspectCommand),
+    CopyLink(crate::link::Share),
     Navigate(carve_net::world::Navigate),
     Browse(carve_net::browse::Ask),
     Panel(SessionCommand),
@@ -393,6 +394,8 @@ struct WatchRequest {
     started: std::time::Instant,
     replay: bool,
     target: Option<carve_net::SessionId>,
+    seek: Option<u32>,
+    arrived: Option<u32>,
     denied: bool,
 }
 

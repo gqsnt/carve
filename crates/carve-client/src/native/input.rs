@@ -412,6 +412,17 @@ impl Session {
                     }
                 }
             }
+            Intent::CopyLink(target) => {
+                if let Screen::Game(p) = &mut self.screen
+                    && let Err(e) = self.lobby.copy_record(&mut p.game, target)
+                {
+                    if p.paused() {
+                        self.lobby.error(e);
+                    } else {
+                        p.ui.message(&e.to_string());
+                    }
+                }
+            }
             Intent::Fullscreen => {
                 self.lobby.options.fullscreen = !self.lobby.options.fullscreen;
                 self.fullscreen();
@@ -436,7 +447,10 @@ impl Session {
                         .error("Invitation expired when the attempt changed");
                     return Ok(false);
                 }
-                if link.route == carve_client::link::Route::Hub && self.lobby.same_hub(link.address)
+                if self.watch_on_current_hub(link) {
+                    self.grab();
+                } else if link.route == carve_client::link::Route::Hub
+                    && self.lobby.same_hub(link.address)
                 {
                     self.lobby.open(Page::Home);
                 } else {

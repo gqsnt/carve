@@ -60,7 +60,7 @@ pub fn parse_hash(s: &str) -> Result<Hash> {
 // non-PB. Only the serialized write makes the eligibility decision. If a
 // concurrent invalidation made omitted media eligible, roll back and stage
 // everything once without consulting the hint.
-// Keep $1..$10 in binding order on SQLite. As in the personal best
+// Keep $1..$11 in binding order on SQLite. As in the personal best
 // lookup, narrow by player before comparing map and rules digests.
 pub(super) const PREFLIGHT: &str = "WITH board AS NOT MATERIALIZED (
  SELECT 1 FROM records WHERE map=$1 AND map_sha256=$2 AND supplement_sha256=$3 AND rules_sha256=$4
@@ -69,7 +69,7 @@ pub(super) const PREFLIGHT: &str = "WITH board AS NOT MATERIALIZED (
  SELECT map_sha256,supplement_sha256,rules_sha256,sim_version FROM records
  WHERE player=$10 AND map=$1 AND track=$5 AND stage=$6 AND style=$7 AND elapsed_ns<=$8)
  SELECT NOT EXISTS(SELECT 1 FROM mine WHERE map_sha256=$2 AND supplement_sha256=$3
- AND rules_sha256=$4 AND sim_version=$9), NOT EXISTS(SELECT 1 FROM board LIMIT 1 OFFSET 9)";
+ AND rules_sha256=$4 AND sim_version=$9), (SELECT COUNT(*) FROM (SELECT 1 FROM board LIMIT $11) AS ahead)";
 #[derive(Default)]
 pub(super) struct Prepared {
     pub cgh: Option<Hash>,

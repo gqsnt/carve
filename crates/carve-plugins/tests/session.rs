@@ -2748,7 +2748,13 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     ];
     db.replace_zones(id, &zones)?;
     let map = Arc::new(map()?);
-    let service = StorageService::sqlite(&path, &[name.into()])?;
+    let service = StorageService::sqlite_configured(
+        &path,
+        &[name.into()],
+        None,
+        Default::default(),
+        Some(cin::verify_pending),
+    )?;
     let make = |store| {
         Host::configured(
             &map,
@@ -2811,11 +2817,13 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     assert_eq!(cin::verify(&map, &bytes)?.run, run);
     assert_eq!(db.best(run.board, None)?.context("WR")?.id, record);
     let mut other = vip.join_as(&map, AccountId(103), "suite", "Friend", false)?;
-    for _ in 0..460 {
+    for tick in 0..460 {
         vip.step(
             &map,
             &mut other,
             UserCmd {
+                // A real monitor observation must remain informational.
+                yaw: if tick == 100 { 160. } else { 0. },
                 forward: 160.,
                 buttons: buttons::FORWARD,
                 ..Default::default()
@@ -2899,7 +2907,35 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
     assert_eq!(db.best(run.board, None)?.context("still WR")?.id, record);
     assert!(scratch.storage().submit(run, &splits, Some(&tape)).is_err());
 
+    let pb = db.best(run.board, Some(other.id))?.context("rank two")?;
+    let (slower, splits, data) = db.stored_inputs(pb.id)?;
+    let recording = carve_db::archive::Recording {
+        run: slower,
+        splits,
+        data,
+        revision: db.stored_revision(slower.board.content)?,
+    };
+    let observations = cin::verify_pending(&recording, carve_db::ProofPin::Promoted)?;
+    assert_eq!(observations.yaw_snap, 1);
+    let mut submission = row(slower)?;
+    submission.inputs = Some(carve_db::blob::unpack_inputs(&recording.data)?);
+    submission.replay = Some(db.replay(pb.id)?);
+    submission.splits = recording.splits.into();
+    assert_eq!(
+        cin::verify_submission(&map, &rules, expected, &submission)?,
+        observations
+    );
     db.invalidate(record, AccountId(101), "test review")?;
+    let start = std::time::Instant::now();
+    while db.best(run.board, None)?.is_none() {
+        anyhow::ensure!(
+            start.elapsed() < std::time::Duration::from_secs(8),
+            "missing promoted proof"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(service.counters().backfill_ns.load(Ordering::Acquire) > 0);
+    assert_eq!(db.best(run.board, None)?.context("promotion")?.id, pb.id);
     let mut corrupt = row(run)?;
     let raw = corrupt.inputs.as_mut().context("input")?;
     *raw.last_mut().context("empty")? ^= 8;
@@ -2932,7 +2968,7 @@ fn private_wr_replays_before_receipt_scratch_survives_restarts() -> Result<()> {
         other.id
     );
     println!(
-        "certified rank 1 verified off-tick, rank 2 skipped replay, modified time and input rejected, review held, Scratch writes blocked"
+        "certified rank 1 verified off-tick, rank 2 verified on promotion with informational yaw signal, modified time and input rejected, review held, Scratch writes blocked"
     );
     drop((writer, store, vip, scratch, db, service));
     std::fs::remove_dir_all(root)?;

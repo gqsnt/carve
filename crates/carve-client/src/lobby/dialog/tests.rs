@@ -244,3 +244,58 @@ fn replacement_and_withdrawal_cannot_leave_a_sticky_transfer() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn link_copy_bound_to_click_and_numeric_hub_reply() -> Result<()> {
+    use crate::link::Share;
+    use carve_net::{Line, NoticeTone, ordered::Event};
+    let mut m = menu()?;
+    let request = ShareRequest {
+        address: "[::1]:4000".parse()?,
+        world: 4,
+        tick: Some(72),
+        prefix: "Record link watch 7 #".into(),
+        sent: Instant::now(),
+        seen: None,
+    };
+    let mut reply = Event {
+        tone: NoticeTone::Reply,
+        span: Default::default(),
+        line: Line {
+            id: 15,
+            text: Text::from("Record link watch 7 #2147483648")?,
+        },
+    };
+    assert_eq!(
+        request.resolve(&reply).context("id")?.to_string(),
+        "carve://v1/record/[::1]:4000/2147483648/72"
+    );
+    reply.tone = NoticeTone::Plain;
+    assert!(request.resolve(&reply).is_none());
+    reply.tone = NoticeTone::Reply;
+    for invalid in [
+        "watch 8 #2",
+        "finish 7 #5",
+        "watch 7 #0",
+        "watch 7 #-1",
+        "watch 7 #8/9",
+        "watch 7 #2?cmd",
+        "watch 7 #9223372036854775808",
+    ] {
+        reply.line.text = Text::from(format!("Record link {invalid}").as_str())
+            .ok()
+            .context("test line")?;
+        assert!(request.resolve(&reply).is_none(), "{invalid}");
+    }
+    for choice in [
+        Share::Watch { epoch: 7, tick: 72 },
+        Share::Finish(4),
+        Share::Row {
+            generation: 10,
+            index: 3,
+        },
+    ] {
+        assert_eq!(m.action(Action::CopyLink(choice)), Intent::CopyLink(choice));
+    }
+    Ok(())
+}

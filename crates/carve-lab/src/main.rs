@@ -2,6 +2,61 @@ use anyhow::{Context, Result, bail, ensure};
 use carve_lab::demo::Demo;
 use std::path::Path;
 
+fn export_inputs(
+    path: &Path,
+    proof: &[u8],
+    verified: &carve_plugins::cin::Verification,
+    commands: &[carve_sim::UserCmd],
+) -> Result<()> {
+    use carve_db::blob::hex;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::File,
+        io::{BufWriter, Write},
+    };
+    ensure!(
+        commands.len() == verified.applied as usize,
+        "command count mismatch"
+    );
+    // Open only after the full deterministic replay and any database match.
+    // A mistyped destination must never replace a source or earlier export.
+    let mut out = BufWriter::new(File::create_new(path).context("create new CSV output")?);
+    let mut write = || -> Result<()> {
+        writeln!(
+            out,
+            "# sim_version={}",
+            verified.manifest.sim_version.name()
+        )?;
+        writeln!(
+            out,
+            "# course_sha256={}",
+            hex(verified.manifest.course_sha256)
+        )?;
+        writeln!(out, "# rules_sha256={}", hex(verified.run.board.rules))?;
+        writeln!(out, "# proof_sha256={}", hex(Sha256::digest(proof).into()))?;
+        writeln!(out, "tick,yaw,pitch,yaw_delta,forward,side,up,buttons")?;
+        let mut previous = None;
+        for (tick, c) in commands.iter().enumerate() {
+            let delta =
+                previous.map_or(0., |yaw: f32| (c.yaw - yaw + 180.).rem_euclid(360.) - 180.);
+            previous = Some(c.yaw);
+            writeln!(
+                out,
+                "{tick},{},{},{delta},{},{},{},{}",
+                c.yaw, c.pitch, c.forward, c.side, c.up, c.buttons
+            )?;
+        }
+        out.flush()?;
+        Ok(())
+    };
+    let result = write();
+    drop(out);
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
 fn main() -> Result<()> {
     carve_sim::check_environment()?;
     let mut args = std::env::args_os().skip(1);
@@ -68,7 +123,7 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-        let path=args.next().context("verify-run <map.bsp|map.cvmap-sim|--retained|--immutable> <db.sqlite> <run-id> [props.cvp] or <map.bsp> <file.cin> [props.cvp]")?;
+        let path=args.next().context("verify-run <map.bsp|map.cvmap-sim|--retained|--immutable> <db.sqlite> <run-id> [props.cvp] or <map.bsp> <file.cin> [props.cvp], optionally followed by --csv <new-path>")?;
         let source = args.next().context("missing payload source")?;
         let source = Path::new(&source);
         ensure!(source.is_file(), "missing input source");
@@ -97,21 +152,43 @@ fn main() -> Result<()> {
                 (bytes, Some((run, splits)))
             }
         };
+        let mut csv = None;
+        let mut props = None;
+        while let Some(arg) = args.next() {
+            if arg == "--csv" && paired.is_none() {
+                ensure!(csv.is_none(), "duplicate --csv");
+                let output = args.next().context("missing --csv path")?;
+                ensure!(
+                    output != "--csv" && !output.is_empty(),
+                    "invalid --csv path"
+                );
+                csv = Some(output);
+            } else {
+                ensure!(
+                    props.is_none()
+                        && revision.is_none()
+                        && path.extension().is_none_or(|s| s != "cvmap-sim")
+                        && !arg.to_string_lossy().starts_with("--"),
+                    "unexpected option"
+                );
+                props = Some(arg);
+            }
+        }
         let level = if let Some(data) = revision {
             carve_bsp::collision::cooked::decode(&data)?.0
         } else if path.extension().is_some_and(|s| s == "cvmap-sim") {
             carve_bsp::collision::cooked::open(path)?.0
         } else {
             let mut bsp = carve_bsp::Bsp::open(path)?;
-            let hulls = if let Some(source) = args.next() {
+            let hulls = if let Some(source) = props {
                 carve_bsp::collision::read_hulls(bsp.header(), std::fs::File::open(source)?)?
             } else {
                 vec![]
             };
             bsp.level_with_props(hulls)?
         };
-        ensure!(args.next().is_none(), "unexpected option");
         let map = carve_sim::game::Map::compile(level)?;
+        let mut applied = None;
         let v = if let Some(path) = paired {
             let (level, info) = carve_bsp::collision::cooked::open(Path::new(&path))?;
             let cooked = carve_sim::game::Map::compile(level)?;
@@ -122,6 +199,10 @@ fn main() -> Result<()> {
                 carve_db::blob::hex(info.sha256)
             );
             v
+        } else if csv.is_some() {
+            let (v, commands) = carve_plugins::cin::applied_commands(&map, &bytes)?;
+            applied = Some(commands);
+            v
         } else {
             carve_plugins::cin::verify(&map, &bytes)?
         };
@@ -130,6 +211,9 @@ fn main() -> Result<()> {
                 v.run == run && v.splits == splits,
                 "capture differs from database record"
             );
+        }
+        if let Some((path, commands)) = csv.zip(applied) {
+            export_inputs(Path::new(&path), &bytes, &v, &commands)?;
         }
         println!(
             "profile={} input telemetry {}",
