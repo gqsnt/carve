@@ -123,7 +123,11 @@ fn promotion_continues_the_paced_wave_before_housekeeping() -> Result<()> {
 
 impl Soak {
     fn new(f: &Fixture, n: usize) -> Result<Self> {
+        Self::with_lease(f, n, f.config().hub.rotation_seconds)
+    }
+    fn with_lease(f: &Fixture, n: usize, seconds: u32) -> Result<Self> {
         let mut cfg = f.config();
+        cfg.hub.rotation_seconds = seconds;
         let issuer = auth::Issuer::generate()?;
         cfg.auth.issuer = issuer.public_key();
         cfg.mode = "bhop".into();
@@ -135,6 +139,7 @@ impl Soak {
         cfg.hub.channels[0].pool = Pool::NamedCycle(cfg.mapcycle[..2].to_vec());
         cfg.hub.channels[1].pool = Pool::Fixed(MAPS[3].into());
         cfg.hub.channels[1].presence = Presence::Lazy;
+        cfg.hub.channels[1].lease_offset = 0;
         for spec in &mut cfg.hub.channels {
             spec.capacity = n as u16;
         }
@@ -335,6 +340,108 @@ fn hub_population_soak() -> Result<()> {
         trial.single()?;
         trial.rotation()?;
     }
+    Ok(())
+}
+
+#[test]
+fn ballot_survives_focus_late_join_and_reconnect_then_explicitly_closes() -> Result<()> {
+    ballot_delivery(8)
+}
+
+#[test]
+#[ignore = "Release synthetic clock, 500 real UDP clients"]
+fn ballot_delivery_500() -> Result<()> {
+    ballot_delivery(500)
+}
+
+fn ballot_delivery(n: usize) -> Result<()> {
+    // Open at first release, accounting for the 125 ms admission spacing.
+    let f = Fixture::new()?;
+    let mut s = Soak::with_lease(&f, n, 180 + n as u32 / 8)?;
+    let idle = |_| (UserCmd::default(), None);
+    for _ in 0..20 {
+        s.tick(idle)?;
+    }
+    let first = s.riders[0].client.vote_prompt().context("missing ballot")?;
+    assert!(first.extend && first.my_vote == 0);
+    assert!(s.riders.iter().all(|r| {
+        r.client
+            .vote_prompt()
+            .is_some_and(|p| p.election_id == first.election_id)
+    }));
+    let before = s.hub.traffic();
+    let mut samples = Vec::new();
+    for _ in 0..300 {
+        samples.push(s.tick(idle)?.as_micros());
+    }
+    let after = s.hub.traffic();
+    assert_eq!(after.ballot_updates, before.ballot_updates);
+    assert_eq!(after.context_updates, before.context_updates);
+    let next = s.riders[0]
+        .client
+        .vote_prompt()
+        .context("missing countdown")?;
+    assert!(next.seconds_left <= first.seconds_left - 3);
+    samples.sort_unstable();
+    println!(
+        "{} 100 Hz {n}p synthetic scheduler, 300 ticks, countdown {} -> {} s, ballot updates {}, context updates {}, server us p50/95/99/max {}/{}/{}/{}, >=10 ms {}",
+        MAPS[0],
+        first.seconds_left,
+        next.seconds_left,
+        after.ballot_updates - before.ballot_updates,
+        after.context_updates - before.context_updates,
+        samples[149],
+        samples[284],
+        samples[296],
+        samples[299],
+        samples.iter().filter(|&&v| v >= 10000).count()
+    );
+    let old = *s.riders[0].client.context().context("card")?;
+    let target = s.riders[1].id;
+    let slot = s.hub.locate(s.riders[0].id).context("viewer")?.1;
+    s.hub.world_mut(0).watch(slot, target)?;
+    let click = format!("!vote extend 1 {}", first.election_id);
+    s.hub.world_mut(0).command(slot, &click)?;
+    s.tick(idle)?;
+    assert!(s.hub.traffic().ballot_updates > after.ballot_updates);
+    // A replacement connection and a fresh admission both require the
+    // current Active value even though the world revision is unchanged.
+    s.resume(2, true)?;
+    s.resume(3, false)?;
+    for _ in 0..40 {
+        s.tick(idle)?;
+    }
+    let viewer = &s.riders[0].client;
+    assert_eq!(viewer.view().focus, Some(target));
+    assert!(!old.matches(&viewer.view()));
+    assert!(
+        viewer
+            .context()
+            .context("watched card")?
+            .matches(&viewer.view())
+    );
+    for (i, r) in s.riders.iter().enumerate() {
+        let p = r.client.vote_prompt().context("lost active ballot")?;
+        assert_eq!(p.election_id, first.election_id);
+        assert_eq!(p.options[0].votes, 1, "tally {i}");
+        assert_eq!(p.my_vote, u8::from(i == 0), "choice {i}");
+    }
+    let live = s.hub.traffic().ballot_updates;
+    for r in &s.riders[1..] {
+        let (_, slot) = s.hub.locate(r.id).context("no voter")?;
+        s.hub.world_mut(0).command(slot, &click)?;
+    }
+    for _ in 0..20 {
+        s.tick(idle)?;
+    }
+    assert_eq!(s.hub.traffic().ballot_updates - live, n as u64);
+    assert!(s.riders.iter().all(|r| r.client.vote_prompt().is_none()));
+    s.check();
+    println!(
+        "explicit closes {n}, resumes {}, {:?}",
+        s.reconnects,
+        s.hub.traffic()
+    );
     Ok(())
 }
 

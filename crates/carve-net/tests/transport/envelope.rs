@@ -260,7 +260,8 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
         rank_gain: Some(3),
         invalid_prespeed: false,
         historical: false,
-        vote: None,
+        world_epoch: 0,
+        view_epoch: 0,
     };
     let raw = c.encode().context("card")?;
     assert_eq!(&raw[..9], b"\x01\x06\0bright");
@@ -274,25 +275,35 @@ fn tlv_skip_column_fallback_and_notice_bytes() -> Result<()> {
     }
     assert_eq!((cursor, raw.len()), (126, 126));
     assert_eq!(CourseContext::decode(&raw), Some(c));
-    let mut voted = c;
-    let mut options = [carve_net::VoteOption::default(); 5];
-    options[0] = carve_net::VoteOption {
-        label: "Yes · Extend (+15m)".try_into()?,
-        votes: 3,
+    let mut retired = raw.to_vec();
+    retired.extend([20, 3, 0, 0xff, 1, 2, 20, 0, 0]);
+    assert_eq!(CourseContext::decode(&retired), Some(c));
+    let live = CourseContext {
+        world_epoch: 5,
+        view_epoch: 7,
+        ..c
     };
-    options[1] = carve_net::VoteOption {
-        label: "No · Vote next map".try_into()?,
-        votes: 1,
+    let wire = live.encode().context("epoch tags")?;
+    assert_eq!(
+        &wire[raw.len()..],
+        &[21, 4, 0, 5, 0, 0, 0, 22, 4, 0, 7, 0, 0, 0]
+    );
+    assert_eq!(CourseContext::decode(&wire), Some(live));
+    for tag in [21, 22] {
+        assert!(CourseContext::decode(&[&wire[..], &[tag, 4, 0, 9, 0, 0, 0]].concat()).is_none());
+    }
+    let mut view = View {
+        world_epoch: 5,
+        view_epoch: 7,
+        ..Default::default()
     };
-    voted.vote = Some(carve_net::MapVote {
-        extend: true,
-        seconds_left: 25,
-        my_vote: 1,
-        count: 2,
-        options,
-    });
-    let voted_raw = voted.encode().context("voted card")?;
-    assert_eq!(CourseContext::decode(&voted_raw), Some(voted));
+    assert!(live.matches(&view));
+    view.view_epoch += 1;
+    assert!(!live.matches(&view));
+    view.view_epoch -= 1;
+    view.world_epoch += 1;
+    assert!(!live.matches(&view));
+    assert!(!c.matches(&view));
     for n in 0..raw.len() {
         if let Some(short) = CourseContext::decode(&raw[..n]) {
             assert_eq!(short.encode().as_deref(), Some(&raw[..n]));
@@ -484,6 +495,122 @@ fn channel_navigation_rejects_retired_scopes() -> Result<()> {
             raw[0] = op;
             assert_eq!(Navigate::decode(&raw), None);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn ballot_replacement_bounds_loss_direction_and_clock_wrap() -> Result<()> {
+    use reliable::Extension;
+    let lane = Extension::Ballot;
+    assert_eq!(
+        (lane as u8, lane.cap(), lane.from_client()),
+        (28, 512, false)
+    );
+    let mut options = [VoteOption::default(); 5];
+    options[0] = VoteOption {
+        label: "Yes · Extend".try_into()?,
+        votes: 3,
+    };
+    options[1] = VoteOption {
+        label: "No · Vote next map".try_into()?,
+        votes: 2,
+    };
+    let active = ballot::ActiveVote {
+        extend: true,
+        sample_tick: u32::MAX - 99,
+        remaining_ticks: 3000,
+        interval_ns: 10_000_000,
+        my_vote: 1,
+        count: 2,
+        options,
+    };
+    let open = Ballot {
+        world_epoch: 7,
+        election_id: u32::MAX,
+        active: Some(active),
+    };
+    let closed = Ballot {
+        active: None,
+        ..open
+    };
+    let next = Ballot {
+        election_id: 0,
+        active: Some(ballot::ActiveVote {
+            extend: false,
+            ..active
+        }),
+        ..open
+    };
+    assert_eq!(
+        open.project(0, 100, Duration::ZERO).unwrap().seconds_left,
+        28
+    );
+    assert_eq!(
+        open.project(0, 0, Duration::from_secs(8))
+            .unwrap()
+            .seconds_left,
+        21
+    );
+    assert_eq!(
+        open.project(0, 0, Duration::from_secs(90))
+            .unwrap()
+            .seconds_left,
+        0
+    );
+    assert!(closed.project(0, 0, Duration::ZERO).is_none());
+    for ballot in [open, closed, next] {
+        let wire = ballot.encode().context("ballot")?;
+        assert_eq!(Ballot::decode(&wire), Some(ballot));
+        assert_eq!(&wire[..5], &[1, 7, 0, 0, 0]);
+        for n in 0..wire.len() {
+            assert!(Ballot::decode(&wire[..n]).is_none());
+        }
+        let mut bad = wire.to_vec();
+        bad.push(0);
+        assert!(Ballot::decode(&bad).is_none());
+        for i in 0..wire.len() {
+            for mask in [1, 0x80, 0xff] {
+                let mut mutated = wire.to_vec();
+                mutated[i] ^= mask;
+                if let Some(value) = Ballot::decode(&mutated) {
+                    assert_eq!(value.encode().as_deref(), Some(mutated.as_slice()));
+                }
+            }
+        }
+    }
+    let mut tx = Channel::server();
+    let mut rx = Channel::default();
+    assert!(tx.publish_extension(lane, vec![0; 513].into()).is_err());
+    let mut held: Vec<Packet> = vec![];
+    for (i, value) in [open, closed, next].into_iter().enumerate() {
+        tx.publish_extension(lane, value.encode().context("encode")?)?;
+        let mut packets = vec![];
+        tx.emit(TOKEN, 100 * i as u32, true, |p| packets.push(p.clone()));
+        // Lose the first transmission, inspect a retransmission.
+        tx.emit(TOKEN, 100 * i as u32 + 90, true, |p| {
+            packets.push(p.clone())
+        });
+        assert_eq!(packets.len(), 2);
+        let mut wire = packets.pop().context("retry")?;
+        let generation = [u32::MAX - 1, u32::MAX, 1][i];
+        wire[14..18].copy_from_slice(&generation.to_le_bytes());
+        let p = decode(&wire).context("packet")?;
+        assert!(rx.receive(&p, true).is_err());
+        let response = rx.receive(&p, false)?;
+        assert!(response.ack.is_some());
+        let (key, bytes) = response.extension.context("missing replacement")?;
+        assert_eq!(key, lane);
+        assert_eq!(Ballot::decode(&bytes), Some(value));
+        assert!(rx.receive(&p, false)?.extension.is_none());
+        for old in &held {
+            assert!(
+                rx.receive(&decode(old).unwrap(), false)?
+                    .extension
+                    .is_none()
+            );
+        }
+        held.push(wire);
     }
     Ok(())
 }

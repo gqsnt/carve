@@ -141,6 +141,7 @@ impl ServerRuntime {
             Extension::WatchSamples,
             Extension::WatchMeta,
             Extension::RunStatus,
+            Extension::Ballot,
         ] {
             v.link.state.retire_extension(lane);
         }

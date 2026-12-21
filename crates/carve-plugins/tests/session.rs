@@ -3916,6 +3916,13 @@ fn six_racing_ghosts_follow_one_camera_through_steps_seeks_and_loops() -> Result
     h.command(&m, &mut r, "!ghost 1")?;
     assert!(r.comparison(0).is_none());
     assert!(r.watching());
+    let camera = r.playback().context("camera")?.tick;
+    h.command(&m, &mut r, "!ghost wr")?;
+    assert_eq!(r.playback().context("same record camera")?.tick, camera);
+    assert_eq!(r.comparison_count(), 6);
+    h.command(&m, &mut r, "!ghost wr")?;
+    assert_eq!(r.playback().context("camera after toggle")?.tick, camera);
+    assert!(r.comparison(0).is_none());
     h.command(&m, &mut r, "!ghost g6")?;
     assert_eq!(r.comparison_count(), 6);
     h.command(&m, &mut r, "!spec off")?;

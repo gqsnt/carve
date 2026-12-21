@@ -776,11 +776,13 @@ impl Session {
                 if let Some(action) = play.hud.score_click(game, point) {
                     return match action {
                         ScoreAction::Spec(id) => command(&format!("!spec live {id}")),
-                        ScoreAction::Follow(ch) => {
-                            Intent::Navigate(carve_net::world::Navigate::Channel(ch))
-                        }
-                        ScoreAction::Vote { extend, choice } => command(&format!(
-                            "!vote {} {choice}",
+                        ScoreAction::Follow => command("!follow"),
+                        ScoreAction::Vote {
+                            election_id,
+                            extend,
+                            choice,
+                        } => command(&format!(
+                            "!vote {} {choice} {election_id}",
                             if extend { "extend" } else { "map" }
                         )),
                     };

@@ -360,6 +360,16 @@ fn private_capacity_switch_overlap_isolation_and_recovery() -> Result<()> {
             .is_err()
     );
     pump(&mut hub, &mut r, 4, None)?;
+    pump(&mut hub, &mut r, 8, Some("!follow"))?;
+    assert!(
+        r.events()
+            .latest()
+            .context("solo notice")?
+            .line
+            .text
+            .contains("No channel to follow in a solo room")
+    );
+    assert!(r.transition().is_none());
     let private = hub.find(first).context("first room")?;
     assert_eq!(hub.world(private).online(), 1);
     assert_eq!(hub.world(private).capacity(), 1);
@@ -389,6 +399,16 @@ fn private_capacity_switch_overlap_isolation_and_recovery() -> Result<()> {
     enter(&mut hub, &mut r, Navigate::Channel(1), Some(&member))?;
     assert!(hub.find(second).is_none());
     assert_eq!(hub.status(0).id, public);
+    pump(&mut hub, &mut r, 8, Some("!follow"))?;
+    assert!(
+        r.events()
+            .latest()
+            .context("head notice")?
+            .line
+            .text
+            .contains("Already on the current channel map")
+    );
+    assert!(r.transition().is_none());
     let third = request_room(&mut hub, &mut r, 4, b)?;
     finish(&mut hub, &mut r, Some(&member))?;
     db.execute(
@@ -631,8 +651,28 @@ fn failed_tools_encoding_consumes_revision_and_keeps_snapshots_flowing() -> Resu
     assert_eq!(hub.status(i).traffic.send_errors, before + 1);
     assert!(r.stats().snapshots > snapshots + 5);
     hub.malformed_tools(id, false)?;
+    // No new runner revision is needed for the unlatched retry.
+    pump(&mut hub, &mut r, 12, None)?;
+    assert_eq!(r.tools().context("missing retry")?.checkpoints.len(), 1);
     pump(&mut hub, &mut r, 25, Some("!save"))?;
     assert_eq!(hub.status(i).traffic.send_errors, before + 1);
     assert_eq!(r.tools().context("no tools")?.checkpoints.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn ballot_reset_republishes_cleared_nomination_without_a_personal_edit() -> Result<()> {
+    let (_f, c) = fleet()?;
+    let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut r = join(&mut hub, "traveller", None)?;
+    enter(&mut hub, &mut r, Navigate::Channel(1), None)?;
+    pump(&mut hub, &mut r, 16, Some("!nominate bhop_eazy_v2"))?;
+    assert_eq!(
+        r.tools().context("tools")?.nominated.as_deref(),
+        Some("bhop_eazy_v2")
+    );
+    hub.world_mut(0).host.ballot().reset_state();
+    pump(&mut hub, &mut r, 16, None)?;
+    assert_eq!(r.tools().context("reset tools")?.nominated, None);
     Ok(())
 }

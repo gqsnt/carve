@@ -927,7 +927,7 @@ impl Host {
     pub fn ballot(&mut self) -> &mut mapvote::Ballot {
         &mut self.ballot
     }
-    pub fn vote_prompt(&self, viewer: PlayerId) -> Option<mapvote::VotePrompt> {
+    pub fn vote_prompt(&self, viewer: PlayerId) -> Option<mapvote::VotePrompt<'_>> {
         self.ballot.prompt(viewer)
     }
     pub fn start_extend_vote(

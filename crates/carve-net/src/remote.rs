@@ -97,6 +97,7 @@ struct Handoff {
 #[derive(Default)]
 struct Sync {
     context: Option<CourseContext>,
+    ballot: Option<(Ballot, u32, Instant)>,
     run_status: Option<results::RunStatus>,
     ssj_enabled: bool,
     watch_meta: Option<Box<watch::WatchMeta>>,
@@ -127,6 +128,9 @@ impl Sync {
         self.watch_meta = None;
         self.watch_samples = None;
         self.run_status = None;
+        self.ballot = None;
+        self.context = None;
+        self.tools = None;
         self.requests = Default::default();
         self.browse.clear();
     }
@@ -152,8 +156,9 @@ impl Sync {
         p: &PacketRef<'_>,
         map: Option<&Map>,
         cfg: Physics,
-        tick: u32,
+        ticks: (u32, Option<u32>),
     ) -> Result<()> {
+        let (tick, authority) = ticks;
         let response = self.lane.receive_at(p, false, tick)?;
         if let Some(ack) = response.ack {
             send(socket, security, &ack)?;
@@ -178,6 +183,13 @@ impl Sync {
                 if let Some(samples) = watch::WatchSamples::decode(&bytes) {
                     self.watch_samples = Some(samples);
                 }
+            }
+            Some((reliable::Extension::Ballot, bytes)) => {
+                self.ballot = Ballot::decode(&bytes).and_then(|b| {
+                    let v = b.active.as_ref()?;
+                    (v.interval_ns == cfg.rate.interval().as_nanos() as u32)
+                        .then(|| (b, authority.unwrap_or(v.sample_tick), Instant::now()))
+                });
             }
             Some((reliable::Extension::RunStatus, bytes)) => {
                 if let Some(value) = results::RunStatus::decode(&bytes) {
@@ -502,7 +514,14 @@ impl Remote {
                         return Err(p.rejection().context("bad rejection")?.into());
                     }
                     PacketKind::Reliable | PacketKind::Ack | PacketKind::Recover => {
-                        if let Err(e) = sync.receive(&socket, session, &p, map, info.physics, 0) {
+                        if let Err(e) = sync.receive(
+                            &socket,
+                            session,
+                            &p,
+                            map,
+                            info.physics,
+                            (0, receiver.last()),
+                        ) {
                             if let Some(bye) = encode::bye(session.token()) {
                                 let _ = send(&socket, session, &bye);
                             }
@@ -749,7 +768,7 @@ impl Remote {
                         &p,
                         Some(map),
                         offer.info.physics,
-                        0,
+                        (0, h.receiver.last()),
                     )?;
                 }
                 PacketKind::State | PacketKind::Fragment => {
@@ -880,7 +899,18 @@ impl Remote {
         self.sync.run_status
     }
     pub fn context(&self) -> Option<&CourseContext> {
-        self.sync.context.as_ref()
+        self.sync
+            .context
+            .as_ref()
+            .filter(|c| !self.in_lobby() && c.matches(&self.client.authority))
+    }
+    pub fn vote_prompt(&self) -> Option<MapVote> {
+        let (ballot, received, when) = self.sync.ballot.as_ref()?;
+        let view = &self.client.authority;
+        if self.in_lobby() || ballot.world_epoch != view.world_epoch {
+            return None;
+        }
+        ballot.project(*received, view.tick, when.elapsed())
     }
     pub fn widgets(&self) -> &Definitions {
         &self.sync.widgets
@@ -1064,9 +1094,12 @@ impl Remote {
                         &p,
                         map,
                         self.physics,
-                        tick,
+                        (tick, Some(self.client.authority.tick)),
                     )?;
                     if self.in_lobby() {
+                        // Delayed world lanes can still be ACKed after Leave.
+                        self.sync.ballot = None;
+                        self.sync.context = None;
                         self.last_snapshot = Instant::now();
                         if !lobby {
                             self.events = Default::default();

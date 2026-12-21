@@ -58,10 +58,7 @@ pub(super) struct Playback {
 }
 impl Runner {
     pub(super) fn leave_replay(&mut self) {
-        let Some(slot) = self.watching.take() else {
-            return;
-        };
-        if let Some(bot) = self.ghosts[slot].take()
+        if let Some(bot) = self.take_viewer()
             && bot.record.id.0 > 0
         {
             self.replay_bookmark = Some(ReplayBookmark {
@@ -71,8 +68,6 @@ impl Runner {
                 tick: bot.cursor,
             });
         }
-        self.ghosts[slot] = self.displaced.take();
-        self.tools_changed();
     }
 
     pub(super) fn refresh_replays(&mut self, db: &dyn BoardReader) -> Result<()> {
@@ -87,8 +82,7 @@ impl Runner {
             } else if bot.archive_if_beaten(db, viewer)? {
                 // CRV20 selects the pose by the WR bit. Move the viewer and
                 // its private cursor together, keeping the replay running.
-                let bot = self.ghosts[slot].take().context("missing replay")?;
-                self.ghosts[slot] = self.displaced.take();
+                let bot = self.take_viewer().context("missing replay")?;
                 self.install_viewer(bot);
                 self.notice(format_args!("Watching replay  •  Record superseded"));
             }
@@ -245,15 +239,9 @@ impl Replays {
             r.install_viewer(ghosts[index].take().context("missing replay")?);
             r.follow_replay(true)?;
         } else {
-            // Preserve the old shortcut to race the same named bot currently
-            // being viewed. Other selections stay paired with the viewer.
-            if r.watching
-                .and_then(|i| r.ghosts[i].as_ref())
-                .is_some_and(|b| b.target == label && b.record.id == bot.record.id)
-                && !matches!(label, ReplayTarget::Saved(_))
-            {
-                r.back();
-            }
+            // A comparison (even the same record as the camera) is a
+            // separate logical slot. Preserve the explicit !spec next →
+            // !ghost next race shortcut, but only after checking capacity.
             if ghosts.iter().all(Option::is_some) {
                 let occupied = (0..COMPARISONS)
                     .filter_map(|i| r.comparison(i))
@@ -271,6 +259,12 @@ impl Replays {
                     r.comparison_count() < COMPARISONS,
                     "6 / 6 active — remove a ghost first"
                 );
+                if label == ReplayTarget::Next
+                    && r.watched_replay()
+                        .is_some_and(|b| b.target == label && b.record.id == bot.record.id)
+                {
+                    r.back();
+                }
                 r.notice(format_args!("{label} ghost  •  {name}  •  {time}"));
             }
             for bot in ghosts.into_iter().flatten() {

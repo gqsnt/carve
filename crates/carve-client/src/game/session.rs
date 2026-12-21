@@ -55,6 +55,7 @@ pub(crate) trait SessionLink: Send {
     fn mode(&self) -> Mode;
     fn features(&self) -> Features;
     fn context(&self) -> Option<CourseContext>;
+    fn vote_prompt(&self) -> Option<carve_net::MapVote>;
     fn watch_ask(&mut self, ask: WatchAsk) -> Result<()>;
     fn watch_meta(&self) -> Option<&WatchMeta>;
     fn watch_samples(&self) -> Option<&WatchSamples>;
@@ -65,6 +66,9 @@ pub(crate) trait SessionLink: Send {
     fn zones_ready(&self, track: u16) -> bool;
     fn zones_generation(&self) -> Option<u32>;
     fn request_zones(&mut self, track: u16) -> Result<()>;
+    // Catalog and pinned record pages have their own request serials,
+    // including while mapless. Sheet actions below belong to a live
+    // world's menu generation and never reuse a Browse row token.
     fn browse(&mut self, request: browse::Request) -> Result<()>;
     fn take_browse(&mut self) -> Option<browse::Response>;
     fn poll_menu(&mut self) -> Result<Option<View>> {
@@ -232,7 +236,11 @@ impl SessionLink for Practice {
         self.local.server.host.setup().features
     }
     fn context(&self) -> Option<CourseContext> {
-        Some(self.target()?.context())
+        self.local.server.course_context(self.local.id())
+    }
+    fn vote_prompt(&self) -> Option<carve_net::MapVote> {
+        let viewer = self.local.server.session(self.local.id())?;
+        self.local.server.vote_prompt(viewer.runner.id)
     }
     fn run_status(&self) -> Option<carve_net::results::RunStatus> {
         Some(
@@ -454,6 +462,9 @@ impl SessionLink for Online {
     }
     fn context(&self) -> Option<CourseContext> {
         self.remote.context().copied()
+    }
+    fn vote_prompt(&self) -> Option<carve_net::MapVote> {
+        self.remote.vote_prompt()
     }
     fn run_status(&self) -> Option<carve_net::results::RunStatus> {
         self.remote.run_status()

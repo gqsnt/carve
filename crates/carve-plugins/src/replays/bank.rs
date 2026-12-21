@@ -47,8 +47,8 @@ impl Runner {
         self.tools_epoch = self.tools_epoch.wrapping_add(1).max(1);
     }
 
-    pub fn tools_revision(&self) -> (u32, u8) {
-        (self.tools_epoch, self.finish_buffer().map_or(0, |v| v.0))
+    pub fn tools_revision(&self) -> (u32, Option<(u8, u64)>) {
+        (self.tools_epoch, self.finish_buffer())
     }
 
     pub(crate) fn finished_replay(&mut self, tape: ReplayLoad, map: &str) {
@@ -207,6 +207,13 @@ impl Runner {
         *self.comparison_mut(slot) = Some(bot);
         self.tools_changed();
         Ok(())
+    }
+
+    pub(super) fn take_viewer(&mut self) -> Option<GhostBot> {
+        let slot = self.watching.take()?;
+        let bot = std::mem::replace(&mut self.ghosts[slot], self.displaced.take());
+        self.tools_changed();
+        bot
     }
 
     pub(super) fn install_viewer(&mut self, bot: GhostBot) {

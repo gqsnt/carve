@@ -51,7 +51,7 @@ pub struct Session {
     pub(crate) watching: watch::Count,
     pub(crate) reviewing: bool,
     pub(crate) archive: Option<watch::Pending>,
-    pub(crate) feed: std::cell::OnceCell<Option<carve_net::LiveFeed>>,
+    pub(crate) feed: std::cell::OnceCell<watch::SubjectFeed>,
     pub runner: Runner,
     pub(crate) ordered: Option<Box<carve_net::ordered::Outbox>>,
     pub last: Step,
@@ -257,20 +257,39 @@ impl World {
         self.emit(Upcall::Chat(from, intent))
     }
 
-    pub fn vote_prompt(&self, viewer: carve_db::AccountId) -> Option<carve_net::MapVote> {
-        let p = self.host.vote_prompt(viewer)?;
-        let mut options = [carve_net::VoteOption::default(); 5];
-        for (dst, src) in options.iter_mut().zip(&p.options) {
-            dst.label = src.label;
-            dst.votes = src.votes;
+    /// Materialize a full replacement only at publication or for a local
+    /// viewer. Ordinary remote snapshots compare VoteRevision instead.
+    pub fn ballot(&self, viewer: carve_db::AccountId, tick: u32) -> carve_net::Ballot {
+        let revision = self.host.ballot_revision(viewer);
+        let interval_ns = self.host.physics().rate.interval().as_nanos() as u32;
+        let active = self
+            .host
+            .vote_prompt(viewer)
+            .map(|p| carve_net::ballot::ActiveVote {
+                extend: p.extend,
+                sample_tick: tick,
+                remaining_ticks: p
+                    .remaining
+                    .as_nanos()
+                    .div_ceil(u128::from(interval_ns))
+                    .max(1) as u16,
+                interval_ns,
+                my_vote: p.my_vote,
+                count: p.count,
+                options: std::array::from_fn(|i| carve_net::VoteOption {
+                    label: p.labels[i],
+                    votes: p.tallies[i],
+                }),
+            });
+        carve_net::Ballot {
+            world_epoch: self.world_epoch,
+            election_id: revision.election_id,
+            active,
         }
-        Some(carve_net::MapVote {
-            extend: p.extend,
-            seconds_left: p.seconds_left,
-            my_vote: p.my_vote,
-            count: p.count,
-            options,
-        })
+    }
+    pub fn vote_prompt(&self, viewer: carve_db::AccountId) -> Option<carve_net::MapVote> {
+        self.ballot(viewer, 0)
+            .project(0, 0, std::time::Duration::ZERO)
     }
 
     pub fn capacity(&self) -> usize {

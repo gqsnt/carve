@@ -55,6 +55,7 @@ pub struct Traffic {
     pub scoreboards: u64,
     pub course_updates: u64,
     pub context_updates: u64,
+    pub ballot_updates: u64,
     pub watch_asks: u64,
     pub watch_meta: u64,
     pub watch_batches: u64,
@@ -237,6 +238,13 @@ impl Link {
         Ok(())
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ToolsRevision {
+    personal: u32,
+    finish: Option<(u8, u64)>,
+    nominations: u32,
+}
+
 pub(crate) struct Peer {
     pub(crate) link: Link,
     plugin_channels: usize,
@@ -255,7 +263,9 @@ pub(crate) struct Peer {
     run_status: Option<carve_net::results::RunStatus>,
     presentation: watch::Presentation,
     menu: u32,
-    tools: (u32, u8),
+    ballot: Option<carve_plugins::mapvote::VoteRevision>,
+    tools: Option<ToolsRevision>,
+    tools_error_rev: Option<ToolsRevision>,
     #[cfg(feature = "test-support")]
     pub(crate) malformed_tools: bool,
     extra_poses: bool,
@@ -360,7 +370,9 @@ impl Peer {
             run_status: None,
             presentation: Default::default(),
             menu: 0,
-            tools: (0, 0),
+            ballot: None,
+            tools: None,
+            tools_error_rev: None,
             #[cfg(feature = "test-support")]
             malformed_tools: false,
             extra_poses: false,
@@ -1243,7 +1255,36 @@ impl Endpoint {
             self.traffic.send_errors += 1;
         }
         let extended = peer.link.extended || peer.link.status.is_some();
-        if extended && peer.tools != s.runner.tools_revision() {
+        let vote = self.server.host.ballot_revision(s.runner.id);
+        let cadence = id % self.roster.period == self.roster.phase;
+        // Election, stage (including Closed) and personal choices are edges.
+        // Tally-only changes share roster pacing. No clock in the key.
+        if peer.ballot.is_none_or(|old| {
+            old.election_id != vote.election_id
+                || old.stage != vote.stage
+                || old.my_vote != vote.my_vote
+                || (cadence && old.tallies != vote.tallies)
+        }) {
+            let ballot = self.server.ballot(s.runner.id, v.tick);
+            if ballot.encode().is_some_and(|bytes| {
+                peer.link
+                    .state
+                    .publish_extension(Extension::Ballot, bytes)
+                    .is_ok()
+            }) {
+                peer.ballot = Some(vote);
+                self.traffic.ballot_updates += 1;
+            } else {
+                self.traffic.send_errors += 1;
+            }
+        }
+        let (personal, finish) = s.runner.tools_revision();
+        let revision = ToolsRevision {
+            personal,
+            finish,
+            nominations: self.server.host.nomination_epoch(),
+        };
+        if extended && peer.tools != Some(revision) {
             let mut tools = s.tools();
             if self.server.host.setup().features.mapvote {
                 tools.nominated = self
@@ -1258,13 +1299,19 @@ impl Endpoint {
                 tools.selected = u8::MAX;
             }
             // Cosmetic state must never stop the authoritative snapshots.
-            peer.tools = (s.runner.tools_revision().0, tools.finish.map_or(0, |v| v.0));
-            if tools.encode().is_none_or(|data| {
+            if tools.encode().is_some_and(|data| {
                 peer.link
                     .state
-                    .publish_extension(carve_net::reliable::Extension::Tools, data)
-                    .is_err()
+                    .publish_extension(Extension::Tools, data)
+                    .is_ok()
             }) {
+                peer.tools = Some(ToolsRevision {
+                    finish: tools.finish,
+                    ..revision
+                });
+                peer.tools_error_rev = None;
+            } else if peer.tools_error_rev != Some(revision) {
+                peer.tools_error_rev = Some(revision);
                 self.traffic.send_errors += 1;
             }
         }
@@ -1278,8 +1325,9 @@ impl Endpoint {
         peer.publish_watch(&self.server, id, ping, &mut self.traffic);
         let target = self.server.focus(id);
         let source = target.unwrap_or(s);
-        let mut context = source.context();
-        context.vote = self.server.vote_prompt(s.runner.id);
+        let Some(context) = self.server.course_context(id) else {
+            return;
+        };
         // A new record can change every board card at once. In large
         // worlds coalesce those updates on the viewer's roster cadence.
         // Changes of focus, rules and timer edges still publish immediately.
@@ -1294,8 +1342,7 @@ impl Endpoint {
                     || old.stage != context.stage
                     || old.invalid_prespeed != context.invalid_prespeed
                     || old.finish != context.finish
-                    || old.vote.map(|v| (v.extend, v.my_vote, v.seconds_left))
-                        != context.vote.map(|v| (v.extend, v.my_vote, v.seconds_left))
+                    || !old.matches(&v)
             });
         if refresh && peer.context.as_ref() != Some(&context) {
             if context
@@ -1362,7 +1409,7 @@ impl Endpoint {
                 self.traffic.feed_encodes += 1;
             }
             self.traffic.feed_recipients += 1;
-            t.cached_feed(&v)
+            t.cached_feed(&v, self.server.clock())
         });
         let result = peer.snapshots.send_cached(
             peer.link.invite.token,

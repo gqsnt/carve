@@ -75,6 +75,7 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
         a.physics,
         d.landing().context("missing world")?.host.physics()
     );
+    let initial_view = a.view().view_epoch;
     for i in 1..=140 {
         let text = match i {
             10 => Some("say hi"),
@@ -140,6 +141,12 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
         }
         if i == 65 {
             assert_eq!(a.view().player.mode, MoveMode::Noclip);
+            assert_eq!(d.traffic().context_updates, 2, "one card per join");
+            assert_eq!(initial_view, a.view().view_epoch);
+            assert_eq!(
+                a.context().context("missing card")?.view_epoch,
+                initial_view
+            );
         }
     }
     assert!(a.stats().corrections > 0 && b.stats().snapshots > 100);
@@ -148,16 +155,16 @@ fn two_players_actual_dedicated_sockets_chat_authority_and_timeout() -> Result<(
         Some(
             d.landing()
                 .context("missing world")?
-                .session(0)
+                .course_context(0)
                 .context("runner")?
-                .context()
         )
     );
     assert_eq!(
         d.traffic().context_updates,
-        2,
-        "one card per join, no 1 Hz poll"
+        3,
+        "one card per join and one view change after teleport, no 1 Hz poll"
     );
+    assert_ne!(initial_view, a.view().view_epoch);
     assert_eq!(a.view().hud.phase, Phase::Practice);
     assert_eq!(b.view().hud.phase, Phase::Idle);
     assert_eq!(a.view().hud.saved, 1);

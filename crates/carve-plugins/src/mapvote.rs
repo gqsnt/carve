@@ -92,28 +92,23 @@ struct Voter {
 
 const STAGE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct VoteOptionInfo {
-    pub label: ArrayString<48>,
-    pub votes: u16,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct VotePrompt {
+/// Labels live with the stage. A peer can compare the small revision
+/// without copying or formatting a single label.
+pub struct VotePrompt<'a> {
     pub extend: bool,
-    pub seconds_left: u8,
+    pub remaining: Duration,
     pub my_vote: u8,
     pub count: u8,
-    pub options: [VoteOptionInfo; 5],
+    pub labels: &'a [ArrayString<48>; 5],
+    pub tallies: &'a [u16; 5],
 }
 
-impl Default for VoteOptionInfo {
-    fn default() -> Self {
-        Self {
-            label: ArrayString::new(),
-            votes: 0,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoteRevision {
+    pub election_id: u32,
+    pub stage: Option<bool>,
+    pub my_vote: u8,
+    pub tallies: [u16; 5],
 }
 
 /// Consumed once by the channel. The immutable pool belongs to this world
@@ -171,8 +166,24 @@ pub struct Ballot {
     auto_vote: Option<AutoVote>,
     election_id: u32,
     access: BallotAccess,
+    nomination_epoch: u32,
 }
 impl Host {
+    pub fn nomination_epoch(&self) -> u32 {
+        self.ballot.nomination_epoch
+    }
+    pub fn ballot_revision(&self, viewer: PlayerId) -> VoteRevision {
+        let v = self.ballot.auto_vote.as_ref();
+        VoteRevision {
+            election_id: self.ballot.election_id,
+            stage: v.map(|v| matches!(v.stage, VoteStage::Extend { .. })),
+            my_vote: v
+                .and_then(|v| v.choices.get(&viewer).copied())
+                .unwrap_or_default(),
+            tallies: v.map_or([0; 5], |v| v.tallies),
+        }
+    }
+
     /// Resolve the vote in this world's immutable pool when publishing private
     /// menu state. No vote or pool scan is needed on ordinary input ticks.
     pub fn nomination(&self, player: PlayerId) -> Option<&str> {
@@ -197,6 +208,7 @@ impl Ballot {
             auto_vote: None,
             election_id: 0,
             access: BallotAccess::Open,
+            nomination_epoch: 0,
         }
     }
     pub fn control(&mut self, control: Control) {
@@ -213,6 +225,7 @@ impl Ballot {
         }
     }
     pub fn reset_state(&mut self) {
+        self.nomination_epoch = self.nomination_epoch.wrapping_add(1);
         self.result = None;
         self.cooldown = None;
         self.auto_vote = None;
@@ -235,25 +248,15 @@ impl Ballot {
     pub fn election_id(&self) -> u32 {
         self.election_id
     }
-    pub(super) fn prompt(&self, viewer: PlayerId) -> Option<VotePrompt> {
-        let active = self.auto_vote.as_ref()?;
-        let seconds_left = active
-            .deadline
-            .saturating_duration_since(self.now)
-            .as_millis()
-            .div_ceil(1000)
-            .min(255) as u8;
-        let my_vote = active.choices.get(&viewer).copied().unwrap_or(0);
-        let options = std::array::from_fn(|i| VoteOptionInfo {
-            label: active.labels[i],
-            votes: active.tallies[i],
-        });
+    pub(super) fn prompt(&self, viewer: PlayerId) -> Option<VotePrompt<'_>> {
+        let v = self.auto_vote.as_ref()?;
         Some(VotePrompt {
-            extend: matches!(active.stage, VoteStage::Extend { .. }),
-            seconds_left,
-            my_vote,
-            count: active.count,
-            options,
+            extend: matches!(v.stage, VoteStage::Extend { .. }),
+            remaining: v.deadline.saturating_duration_since(self.now),
+            my_vote: v.choices.get(&viewer).copied().unwrap_or_default(),
+            count: v.count,
+            labels: &v.labels,
+            tallies: &v.tallies,
         })
     }
     fn candidates(
@@ -605,6 +608,15 @@ impl Ballot {
                 "map" => (Some(false), parts.next().context("Use !vote <number>")?),
                 other => (None, other),
             };
+            // TAB qualifies both stage and election. Numeric chat shortcuts
+            // deliberately target the currently open stage.
+            if let Some(serial) = parts.next() {
+                ensure!(
+                    expected_extend.is_some()
+                        && serial.parse::<u32>().ok() == Some(self.election_id),
+                    "That election has ended"
+                );
+            }
             ensure!(parts.next().is_none(), "Use !vote <number>");
             let choice = raw.parse::<u8>().ok().context("Use !vote <number>")?;
             return self.cast_auto_vote(s, r, choice, expected_extend);

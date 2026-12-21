@@ -939,6 +939,34 @@ fn live_spectators_keep_their_own_checkpoints_and_are_not_spec_targets() -> Resu
 }
 
 #[test]
+fn watched_card_cannot_follow_a_reused_slot() -> Result<()> {
+    let mut s = server()?;
+    let slot = s.join("one", false)?;
+    let viewer = s.join("viewer", false)?;
+    let first = s.session(slot).context("one")?.session;
+    s.watch(viewer, first)?;
+    s.tick(&[]);
+    let old = s.course_context(viewer).context("old card")?;
+    assert_eq!(s.view(viewer, 0).context("old view")?.focus, Some(first));
+    s.leave(slot);
+    assert_eq!(s.join("two", false)?, slot);
+    let second = s.session(slot).context("two")?.session;
+    assert_ne!(first, second);
+    assert!(s.focus(viewer).is_none());
+    s.tick(&[]);
+    let v = s.view(viewer, 0).context("returned")?;
+    assert!(v.focus.is_none() && !old.matches(&v));
+    assert!(s.watch(viewer, first).is_err());
+    s.watch(viewer, second)?;
+    s.tick(&[]);
+    let v = s.view(viewer, 0).context("new view")?;
+    assert_eq!(v.focus, Some(second));
+    assert!(!old.matches(&v));
+    assert!(s.course_context(viewer).context("new card")?.matches(&v));
+    Ok(())
+}
+
+#[test]
 fn context_tracks_live_watchers_without_polling() -> Result<()> {
     let mut server = server()?;
     let target = server.join("Ace", false)?;

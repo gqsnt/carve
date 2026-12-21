@@ -1747,6 +1747,7 @@ fn pre_end_extend_vote_resets_lease_or_triggers_map_vote() -> Result<()> {
         .context("missing extend vote")?;
     assert!(prompt.extend && prompt.count == 2);
 
+    let old_click = format!("!vote extend 1 {}", prompt.election_id);
     // Vote Yes (!1): resets map lease back to full 900s!
     h.world_mut(0).command(slot, "!1")?;
     h.schedule(at_3min + seconds(1))?;
@@ -1765,6 +1766,8 @@ fn pre_end_extend_vote_resets_lease_or_triggers_map_vote() -> Result<()> {
         .vote_prompt(account)
         .context("missing second extend vote")?;
     assert!(prompt.extend);
+    assert!(h.world_mut(0).command(slot, &old_click).is_err());
+    assert_eq!(h.world(0).vote_prompt(account), Some(prompt));
 
     // Vote No (!2): immediately transitions to Next Map Vote with both other maps.
     h.world_mut(0).command(slot, "!2")?;

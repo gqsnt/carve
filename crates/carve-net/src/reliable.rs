@@ -21,9 +21,10 @@ pub enum Extension {
     WatchMeta = 25,
     WatchSamples = 26,
     RunStatus = 27,
+    Ballot = 28,
 }
 impl Extension {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::BrowseAsk,
         Self::Browse,
         Self::Tools,
@@ -31,6 +32,7 @@ impl Extension {
         Self::WatchMeta,
         Self::WatchSamples,
         Self::RunStatus,
+        Self::Ballot,
     ];
     pub const fn from_client(self) -> bool {
         matches!(self, Self::BrowseAsk | Self::WatchAsk)
@@ -47,11 +49,19 @@ impl Extension {
             Self::WatchMeta => 4096,
             Self::WatchSamples => 2048,
             Self::RunStatus => 128,
+            Self::Ballot => 512,
         }
     }
 }
 const LANES: usize = KEYS + Extension::ALL.len();
-const _: () = assert!(LANES <= u32::BITS as usize);
+const _: () = {
+    assert!(KEYS == 13 && LANES == 21 && LANES <= u32::BITS as usize);
+    let mut i = 0;
+    while i < Extension::ALL.len() {
+        assert!(Extension::ALL[i].index() == KEYS + i);
+        i += 1;
+    }
+};
 fn index(tag: u8) -> Option<usize> {
     Key::read(tag).map(Key::index).or_else(|| {
         Extension::ALL

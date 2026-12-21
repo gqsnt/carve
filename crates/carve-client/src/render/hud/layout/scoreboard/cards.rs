@@ -1,22 +1,23 @@
 use super::*;
-use carve_net::{MapTimerKind, MapVote, tools::Tools, world::DirectoryRow};
+use carve_net::{MapTimerKind, MapVote, tools::Tools};
 
 const GAP: f32 = 12.;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct CardHits {
-    pub follow: Option<([f32; 4], u16)>,
+    pub follow: Option<[f32; 4]>,
+    pub election_id: u32,
     pub vote_extend: bool,
     pub votes: [Option<[f32; 4]>; 5],
 }
 
 impl CardHits {
     pub(super) fn hit(&self, [x, y]: [f32; 2]) -> Option<ScoreAction> {
-        if let Some(([a, b, w, h], ch)) = self.follow
+        if let Some([a, b, w, h]) = self.follow
             && (a..a + w).contains(&x)
             && (b..b + h).contains(&y)
         {
-            return Some(ScoreAction::Follow(ch));
+            return Some(ScoreAction::Follow);
         }
         for (i, rect) in self.votes.iter().enumerate() {
             if let Some([a, b, w, h]) = *rect
@@ -24,6 +25,7 @@ impl CardHits {
                 && (b..b + h).contains(&y)
             {
                 return Some(ScoreAction::Vote {
+                    election_id: self.election_id,
                     extend: self.vote_extend,
                     choice: (i + 1) as u8,
                 });
@@ -114,20 +116,6 @@ impl Stack {
     }
 }
 
-fn channel_head(g: &Game) -> Option<(u16, &DirectoryRow)> {
-    let hub = g.hub()?;
-    let here = hub
-        .worlds
-        .iter()
-        .find(|r| r.epoch != 0 && r.epoch == g.view.world_epoch)?;
-    let head = hub.worlds.iter().find(|r| {
-        r.channel_id == here.channel_id
-            && r.flags & carve_net::world::flags::CHANNEL != 0
-            && r.epoch != here.epoch
-    })?;
-    Some((head.channel_id, head))
-}
-
 fn timer_label(secs: u16) -> ArrayString<16> {
     let mut out = ArrayString::new();
     let _ = write!(out, "{}:{:02}", secs / 60, secs % 60);
@@ -138,17 +126,14 @@ fn stamp(time: Option<u64>) -> ArrayString<256> {
     time.map_or_else(|| label!("—"), |ns| telemetry::clock(ns, None))
 }
 
-fn banner_height(g: &Game) -> (f32, Option<u16>, Option<MapVote>) {
-    let s = g.view.hud;
-    if s.map_timer.kind == MapTimerKind::Overtime
-        && let Some((ch, _)) = channel_head(g)
-    {
-        return (84., Some(ch), None);
+fn banner_height(g: &Game) -> (f32, bool, Option<MapVote>) {
+    if g.view.hud.map_timer.kind == MapTimerKind::Overtime {
+        return (84., true, None);
     }
-    if let Some(vote) = g.context().and_then(|c| c.vote) {
-        return (42. + 26. * f32::from(vote.count), None, Some(vote));
+    if let Some(vote) = g.vote_prompt() {
+        return (42. + 26. * f32::from(vote.count), false, Some(vote));
     }
-    (0., None, None)
+    (0., false, None)
 }
 
 pub(super) fn card_hits(size: [f32; 2], g: &Game, ui: &Interface) -> CardHits {
@@ -167,11 +152,12 @@ pub(super) fn card_hits(size: [f32; 2], g: &Game, ui: &Interface) -> CardHits {
         last.map_or(0., |f| f.height(true)),
     );
     let mut hits = CardHits::default();
-    if let Some(ch) = follow_ch {
+    if follow_ch {
         let [x, y, w, _] = stack.banner_rect();
         let end = x + w - 16.;
-        hits.follow = Some((stack.map_rect([end - 76., y + 43., 76., 28.]), ch));
+        hits.follow = Some(stack.map_rect([end - 76., y + 43., 76., 28.]));
     } else if let Some(v) = vote {
+        hits.election_id = v.election_id;
         hits.vote_extend = v.extend;
         let [x, y, w, _] = stack.banner_rect();
         let left = x + 16.;
@@ -206,7 +192,7 @@ impl Canvas<'_> {
         );
         let start = self.data.len();
         self.map_info(g, stack);
-        if follow_ch.is_some() {
+        if follow_ch {
             self.follow_card(g, stack.banner_rect());
         } else if let Some(v) = vote {
             self.vote_card(g, v, stack.banner_rect());
@@ -351,9 +337,6 @@ impl Canvas<'_> {
     }
 
     fn follow_card(&mut self, g: &Game, rect: [f32; 4]) {
-        let Some((_, head)) = channel_head(g) else {
-            return;
-        };
         let [x, y, w, _] = rect;
         let left = x + 16.;
         let end = x + w - 16.;
@@ -369,7 +352,7 @@ impl Canvas<'_> {
             if secs <= 60 { RED } else { SUB },
         );
         self.rect([left, y + 34., w - 32., 1.], 0., LINE);
-        let map = head.map.as_deref().unwrap_or("Next map");
+        let map = "Current channel map";
         self.text(
             Body,
             self.fit(Body, map, (w - 118.).max(64.)),
@@ -522,16 +505,18 @@ fn three_card_stack_uses_real_heights_with_clear_center_and_bottom() {
                         let [bx, by, bw, _] = s.banner_rect();
                         let mapped = s.map_rect([bx + bw - 16. - 76., by + 43., 76., 28.]);
                         let hits = CardHits {
-                            follow: Some((mapped, 7)),
+                            follow: Some(mapped),
+                            election_id: 17,
                             vote_extend: false,
                             votes: [None; 5],
                         };
                         let mid = [mapped[0] + mapped[2] * 0.5, mapped[1] + mapped[3] * 0.5];
-                        assert_eq!(hits.hit(mid), Some(ScoreAction::Follow(7)));
+                        assert_eq!(hits.hit(mid), Some(ScoreAction::Follow));
                     } else if banner > 100. {
                         let [bx, by, bw, _] = s.banner_rect();
                         let mut hits = CardHits {
                             follow: None,
+                            election_id: 17,
                             vote_extend: false,
                             votes: [None; 5],
                         };
@@ -549,6 +534,7 @@ fn three_card_stack_uses_real_heights_with_clear_center_and_bottom() {
                             assert_eq!(
                                 hits.hit(mid),
                                 Some(ScoreAction::Vote {
+                                    election_id: 17,
                                     extend: false,
                                     choice: (i + 1) as u8,
                                 })

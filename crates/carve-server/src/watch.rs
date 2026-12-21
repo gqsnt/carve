@@ -73,12 +73,29 @@ impl Count {
     }
 }
 
+pub(crate) struct SubjectFeed {
+    turn: u32,
+    session: SessionId,
+    encoded: Option<LiveFeed>,
+}
+
 impl Session {
     pub fn target(&self) -> Option<SpectateTarget> {
         self.focus.filter(|_| self.runner.live())
     }
-    pub(super) fn cached_feed(&self, v: &View) -> Option<&LiveFeed> {
-        self.feed.get_or_init(|| LiveFeed::encode(v)).as_ref()
+    pub(super) fn cached_feed(&self, v: &View, turn: u32) -> Option<&LiveFeed> {
+        let session = v.focus.filter(|&s| s == self.session)?;
+        let cached = self.feed.get_or_init(|| SubjectFeed {
+            turn,
+            session,
+            encoded: LiveFeed::encode(v),
+        });
+        // The watch pass retires each turn. If an out-of-band snapshot
+        // ever crosses that boundary, let Sender encode its current view.
+        if (cached.turn, cached.session) != (turn, session) {
+            return None;
+        }
+        cached.encoded.as_ref()
     }
 }
 impl Server {

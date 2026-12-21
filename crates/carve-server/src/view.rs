@@ -236,7 +236,8 @@ impl Session {
 
             finish: c.finish.map(timer_tone),
             spectators: self.watching.published,
-            vote: None,
+            world_epoch: 0,
+            view_epoch: self.runner.view_epoch,
         }
     }
 
@@ -284,6 +285,16 @@ pub(super) fn readout(r: &Runner) -> Readout {
 }
 
 impl World {
+    /// Subject facts always carry the viewer's authority epochs.
+    pub fn course_context(&self, id: usize) -> Option<CourseContext> {
+        let viewer = self.session(id)?;
+        let subject = self.focus(id).unwrap_or(viewer);
+        Some(CourseContext {
+            world_epoch: self.world_epoch,
+            view_epoch: viewer.runner.view_epoch,
+            ..subject.context()
+        })
+    }
     pub fn view(&self, id: usize, queued: u8) -> Option<View> {
         let s = self.session(id)?;
         let r = &s.runner;

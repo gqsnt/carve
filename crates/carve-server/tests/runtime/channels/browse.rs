@@ -201,6 +201,18 @@ fn pinned_record_rejects_stale_pages_and_opens_paused_at_zero() -> Result<()> {
     assert_eq!(first.pr_rank, Some(1));
     assert_eq!(first.total, 1);
     assert_eq!(first.rows[0].diff_ns, 0);
+    // Both entry points show the same board. Closing a legacy Sheet
+    // cannot consume, replace or select a pinned Browse generation.
+    pump(&mut hub, &mut r, 12, Some("!wr"))?;
+    let sheet = r.sheet().context("legacy records sheet")?;
+    assert_eq!(sheet.kind, carve_net::menu::Kind::Records);
+    assert_eq!(sheet.board, first.board);
+    assert_eq!(sheet.rows[0].label, first.rows[0].player);
+    let elapsed = carve_plugins::Time(first.rows[0].elapsed_ns).to_string();
+    assert!(sheet.rows[0].detail.starts_with(&elapsed));
+    r.ask(sheet.ask(carve_net::menu::Choice::Close))?;
+    pump(&mut hub, &mut r, 12, None)?;
+    assert!(r.sheet().is_none());
     let Page::Records(second) = ask(&mut hub, &mut r, 2, records(current))? else {
         anyhow::bail!("second page")
     };

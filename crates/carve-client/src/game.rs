@@ -227,7 +227,10 @@ impl Game {
         if let Some(c) = self.test_card {
             return Some(c);
         }
-        self.link.context()
+        self.link.context().filter(|c| c.matches(&self.view))
+    }
+    pub fn vote_prompt(&self) -> Option<carve_net::MapVote> {
+        self.link.vote_prompt()
     }
     pub fn widgets(&self) -> carve_net::Definitions {
         #[cfg(test)]
