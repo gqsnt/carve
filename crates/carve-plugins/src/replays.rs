@@ -493,9 +493,13 @@ impl GhostBot {
             }
         };
         let replay = Ghost::validate(data, Some(map))?;
-        let inputs = inputs
-            .map(|v| cin::Table::build(map, &v, record.run))
-            .transpose()?;
+        let inputs = match inputs
+            .map(|v| cin::Table::build(map, v, record.run))
+            .transpose()
+        {
+            Err(e) if e.is::<carve_db::UnsupportedProof>() => None,
+            result => result?,
+        };
         let mut bot = Self::prepare(record, replay, splits, false, rate, u16::MAX, 0)?;
         bot.preview = Some(initial_io);
         bot.playback = Some(Box::new(Playback {
@@ -519,6 +523,13 @@ impl GhostBot {
                 && s.tick <= self.record.run.ticks)
                 .then_some(s.tick)
         })
+    }
+
+    pub(super) fn branch(&self, map: &Map, cfg: Physics) -> Result<Option<(Player, MapState)>> {
+        match self.playback.as_ref().and_then(|p| p.inputs.as_ref()) {
+            Some(table) => table.branch(map, cfg, self.cursor),
+            None => Ok(None),
+        }
     }
 
     pub fn air_tick(&self, tick: u32) -> Option<detect::AirTick> {

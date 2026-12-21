@@ -58,6 +58,7 @@ pub enum Action {
     Next,
     Noclip,
     Practice,
+    Repeat,
     End,
     ClearSaves,
     DeleteSave,
@@ -99,7 +100,7 @@ impl Action {
             Zone | Zones => Handler::Timing,
             WorldRecord | PersonalBest | MapsLeft | Top | Rank => Handler::Records,
             Save | Teleport | TeleportTo(_) | Previous | Next | Noclip | Practice | End
-            | ClearSaves | DeleteSave => Handler::Practice,
+            | ClearSaves | DeleteSave | Repeat => Handler::Practice,
             Ghost | Replay | Spectate | Seek => Handler::Replays,
             Widget => Handler::Presentation,
             _ => return None,
@@ -112,6 +113,7 @@ impl Action {
             Admin(_) | Invalidate | DeleteRecord | Zone | Zones | Widget | Mode | Chat(_)
             | Custom => false,
             Shortcut(_) => mode != Some(carve_sim::Mode::Surf),
+            Repeat => mode != Some(carve_sim::Mode::Bhop) && f.practice && f.zones,
             StageBest | BonusBest => mode != Some(carve_sim::Mode::Bhop) && f.zones,
             WorldRecord | PersonalBest | MapsLeft | Top | Rank => f.zones,
             Saves | Save | Teleport | TeleportTo(_) | Previous | Next | Noclip | Practice | End
@@ -219,6 +221,7 @@ const ENTRIES: &[Entry] = &[
     hint("prev", Action::Previous),
     hint("r", Action::Restart),
     hint("rank", Action::Rank),
+    entry("repeat", Action::Repeat),
     entry("replay", Action::Replay),
     entry("report", Action::Admin(Moderation::Report)),
     entry("restart", Action::Restart),

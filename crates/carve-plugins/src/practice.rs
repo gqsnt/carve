@@ -130,10 +130,12 @@ pub(super) enum Change {
     Delete(usize),
     Clear,
     Triggers(bool),
+    Delay(f32),
     Noclip(Player),
     Restore(usize),
     FromReplay {
         player: Player,
+        io: Box<MapState>,
         stage: u16,
         elapsed: u64,
     },
@@ -211,11 +213,28 @@ fn safe(s: &Facts<'_>, p: &Player, io: &MapState) -> bool {
 }
 
 fn from_replay(s: &Facts<'_>) -> Result<Change> {
-    use carve_sim::Vec3;
     let bot = s
         .replay
         .filter(|bot| bot.playback.is_some())
         .context("Watch a replay first")?;
+    let (player, io) = match bot.branch(s.map, s.cfg)? {
+        Some(state) => state,
+        None => estimated_pose(s, bot)?,
+    };
+    ensure!(
+        safe(s, &player, &io),
+        "Replay position obstructed. Step one tick and retry"
+    );
+    Ok(Change::FromReplay {
+        player,
+        io: Box::new(io),
+        stage: s.stage,
+        elapsed: bot.elapsed(),
+    })
+}
+
+fn estimated_pose(s: &Facts<'_>, bot: &GhostBot) -> Result<(Player, MapState)> {
+    use carve_sim::Vec3;
     let pose = bot.pose;
     let cfg = s.cfg;
     let mut player = Player {
@@ -241,21 +260,13 @@ fn from_replay(s: &Facts<'_>) -> Result<Change> {
         }
     }
     let io = bot.preview.as_deref().unwrap_or(s.spawn_io);
-    ensure!(
-        safe(s, &player, io),
-        "Replay position obstructed. Step one tick and retry"
-    );
     player.eye_height = cfg.body.view_limit(
         &s.map.world(io),
         player.position,
         player.ducked,
         player.eye_height,
     );
-    Ok(Change::FromReplay {
-        player,
-        stage: s.stage,
-        elapsed: bot.elapsed(),
-    })
+    Ok((player, io.clone()))
 }
 
 impl Practice {
@@ -296,6 +307,21 @@ impl Practice {
             return from_replay(s);
         }
         match cmd.action {
+            Action::Repeat => {
+                ensure!(
+                    self.repeat.is_some_and(|r| r.explicit),
+                    "Start a practice drill with !sN p first"
+                );
+                let delay = match cmd.args {
+                    "fast" => 0.20,
+                    "default" => DEFAULT_DELAY,
+                    value => value
+                        .parse::<f32>()
+                        .context("Use !repeat fast, default or seconds")?,
+                };
+                ensure!(delay.is_finite(), "Invalid repeat delay");
+                Ok(Change::Delay(delay.clamp(0.15, 3.)))
+            }
             Action::Save => {
                 let mut p = s.player;
                 if p.mode == MoveMode::Noclip {
@@ -404,33 +430,49 @@ fn transfer(s: &Facts<'_>, pose: Pose, stage: Option<u16>) -> Result<Change> {
     Ok(Change::Teleport { player, stage })
 }
 
+const DEFAULT_DELAY: f32 = 1.5;
+
 /// A shorthand stage selection keeps its first legitimate ranked attempt.
 /// Explicit drills and automatic retries never write to the board.
 #[derive(Clone, Copy)]
 pub(super) struct Repeat {
     pub drill: bool,
+    explicit: bool,
+    pub delay: f32,
     held: u32,
 }
 impl Repeat {
     pub fn fresh(drill: bool) -> Self {
-        Self { drill, held: 0 }
+        Self {
+            drill,
+            explicit: drill,
+            delay: DEFAULT_DELAY,
+            held: 0,
+        }
     }
 }
 
 impl Practice {
-    pub(super) fn retry_due(&mut self, phase: Phase, spectating: bool, cfg: Physics) -> bool {
-        let Some(repeat) = &mut self.repeat else {
-            return false;
-        };
+    pub(super) fn retry_due(
+        &mut self,
+        phase: Phase,
+        spectating: bool,
+        cfg: Physics,
+    ) -> Option<Repeat> {
+        let repeat = self.repeat.as_mut()?;
         if spectating || phase == Phase::Practice {
             self.repeat = None;
-            return false;
+            return None;
         }
         if matches!(phase, Phase::Finished | Phase::Invalid) {
             repeat.held = repeat.held.saturating_add(1);
-            return repeat.held >= cfg.rate.ticks(1.5);
+            return (repeat.held >= cfg.rate.ticks(repeat.delay)).then_some(Repeat {
+                drill: true,
+                held: 0,
+                ..*repeat
+            });
         }
         repeat.held = 0;
-        false
+        None
     }
 }

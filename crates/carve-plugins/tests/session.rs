@@ -17,6 +17,9 @@ use std::{
     },
 };
 
+#[path = "session/branch.rs"]
+mod branch;
+
 fn map() -> Result<Map> {
     let mut b = CollisionBuilder::default();
     b.cuboid(

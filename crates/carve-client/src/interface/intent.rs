@@ -183,8 +183,8 @@ fn classify(action: Action, args: &str) -> Policy {
         Channel | World | Follow => TRAVEL,
         Help | Bonuses | Equip(_) | StageBest | BonusBest | Maps | MapInfo | Hide | RockTheVote
         | Nominate | NextMap | Extend | Vote | VoteChoice(_) | WorldRecord | PersonalBest
-        | MapsLeft | Top | Rank | Zones | Save | ClearSaves | DeleteSave | Seek | Widget | Mode
-        | Invalidate | DeleteRecord | Saves | Admin(_) | Chat(_) | Custom => KEEP,
+        | MapsLeft | Top | Rank | Zones | Save | ClearSaves | DeleteSave | Repeat | Seek
+        | Widget | Mode | Invalidate | DeleteRecord | Saves | Admin(_) | Chat(_) | Custom => KEEP,
     }
 }
 

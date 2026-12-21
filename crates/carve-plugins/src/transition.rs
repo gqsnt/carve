@@ -70,6 +70,15 @@ impl Runner {
 
     fn apply_practice(&mut self, s: &Services<'_>, change: Change) -> Result<()> {
         match change {
+            Change::Delay(delay) => {
+                self.practice
+                    .repeat
+                    .as_mut()
+                    .context("missing practice drill")?
+                    .delay = delay;
+                self.notice(format_args!("Practice retry in {delay:.2} s"));
+                return Ok(());
+            }
             Change::Triggers(next) => {
                 self.practice.noclip_triggers = next;
                 if self.player.mode == MoveMode::Noclip {
@@ -118,20 +127,14 @@ impl Runner {
             }
             Change::FromReplay {
                 player,
+                io,
                 stage,
                 elapsed,
             } => {
-                let io = self
-                    .watched_replay()
-                    .context("missing playback")?
-                    .preview
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(|| s.initial_io());
                 self.relocate(s, &player)?;
                 self.back();
                 self.player = player;
-                self.io = io;
+                self.io = *io;
                 self.practice();
                 self.core.timer.stage = stage;
                 self.core.timer.restore_practice(Some(elapsed));
@@ -201,19 +204,19 @@ impl Runner {
     }
 
     pub(super) fn retry(&mut self, s: &Services<'_>) -> bool {
-        if !self
+        let Some(repeat) = self
             .practice
             .retry_due(self.phase(), self.watching(), s.physics())
-        {
+        else {
             return false;
-        }
+        };
         let stage = self.board().stage;
         if let Err(e) = self.restart(s, self.track()) {
             self.practice.repeat = None;
             self.notice(format_args!("Repeat disabled  •  {e}"));
             return false;
         }
-        self.practice.repeat = Some(Repeat::fresh(true));
+        self.practice.repeat = Some(repeat);
         self.notice(format_args!("Practice  •  Stage {stage}  •  !m to exit"));
         true
     }

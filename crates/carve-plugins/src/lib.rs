@@ -1383,7 +1383,8 @@ impl Host {
         let result = if runner.watching() {
             Step::default()
         } else {
-            if runner.phase() != Phase::Practice {
+            if runner.phase() != Phase::Practice && !runner.practice.repeat.is_some_and(|r| r.drill)
+            {
                 if runner.phase() != Phase::Running
                     && (runner.phase() != Phase::Ready || before.grounded())
                 {

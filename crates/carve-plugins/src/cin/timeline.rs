@@ -1,14 +1,17 @@
 //! Prepare exact telemetry once for all viewers. Display poses still come
-//! from CGH including the sub-tick endpoints. No authoritative step, even
-//! for a random seek to the end of a checkpoint interval.
+//! from CGH including the sub-tick endpoints. A seek never simulates.
+//! Only a deliberate branch into unranked practice reconstructs state.
 use super::{Header, INTERVAL, Reader, decode, header};
 use crate::{
     Movement,
     detect::{self, AirTick, AirTotals},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use carve_db::Run;
-use carve_sim::game::Map;
+use carve_sim::{
+    Physics, Player,
+    game::{CourseRules, Map, MapState},
+};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -18,12 +21,21 @@ pub(crate) struct Sample {
 }
 
 pub(crate) struct Table {
+    raw: Arc<[u8]>,
+    anchors: Box<[usize]>,
+    skip: u32,
+    applied: u32,
+    physics: Physics,
+    course: Arc<CourseRules>,
+    // Streams place an anchor *before* each command block. At an exact
+    // block end no next command exists to carry the final checkpoint.
+    aligned_finish: Option<Box<(Player, MapState)>>,
     samples: Box<[Sample]>,
     pub(crate) launch: Option<AirTotals>,
 }
 impl Table {
-    pub(crate) fn build(map: &Map, raw: &[u8], expected: Run) -> Result<Arc<Self>> {
-        let mut r = Reader(raw);
+    pub(crate) fn build(map: &Map, raw: Arc<[u8]>, expected: Run) -> Result<Arc<Self>> {
+        let mut r = Reader(&raw);
         let Header {
             program,
             manifest,
@@ -36,7 +48,10 @@ impl Table {
         let map = program.as_ref().unwrap_or(map);
         let skip = applied - run.ticks;
         let mut last = [0; 6];
+        let mut anchors = Vec::with_capacity(applied.div_ceil(INTERVAL) as usize);
+        anchors.push(raw.len() - r.0.len());
         let (mut player, mut io) = r.anchor(map, true)?;
+        ensure!(player.style == run.board.style, "wrong playback style");
         // Every command has at least one mask byte. Check this necessary
         // bound before trusting the header's (also capped) sample count.
         ensure!(r.0.len() >= applied as usize, "short input stream");
@@ -45,10 +60,11 @@ impl Table {
         let mut launch = None;
         for i in 0..applied {
             if i != 0 && i.is_multiple_of(INTERVAL) {
+                anchors.push(raw.len() - r.0.len());
                 last = [0; 6];
                 let (p, state) = r.anchor(map, false)?;
                 ensure!(
-                    p.words() == player.words() && state == io,
+                    p.words() == player.words() && state.bit_eq(&io),
                     "replay anchor divergence"
                 );
             }
@@ -118,10 +134,57 @@ impl Table {
             r.0.is_empty() && samples.len() == run.ticks as usize + 1,
             "invalid telemetry length"
         );
+        ensure!(
+            super::digest(&player, &io)? == manifest.finish_sha256,
+            "wrong playback finish"
+        );
         Ok(Arc::new(Self {
+            raw,
+            anchors: anchors.into_boxed_slice(),
+            skip,
+            applied,
+            physics: manifest.physics,
+            course: course.rules,
+            aligned_finish: applied
+                .is_multiple_of(INTERVAL)
+                .then(|| Box::new((player, io))),
             samples: samples.into_boxed_slice(),
             launch,
         }))
+    }
+
+    /// Frame zero names the state after the launch prefix. The final
+    /// fractional CGH crossing belongs to the last complete applied step.
+    pub(crate) fn branch(
+        &self,
+        map: &Map,
+        cfg: Physics,
+        frame: u32,
+    ) -> Result<Option<(Player, MapState)>> {
+        if map.sim_revision() != self.physics.revision || cfg.revision != self.physics.revision {
+            return Ok(None);
+        }
+        let target = self.skip.saturating_add(frame).min(self.applied);
+        if target == self.applied
+            && let Some(state) = self.aligned_finish.as_deref()
+        {
+            return Ok(Some(state.clone()));
+        }
+        let block = target / INTERVAL;
+        let offset = *self
+            .anchors
+            .get(block as usize)
+            .context("missing replay anchor")?;
+        let mut r = Reader(self.raw.get(offset..).context("bad replay offset")?);
+        let (mut player, mut io) = r.anchor(map, block == 0)?;
+        let mut last = [0; 6];
+        for _ in 0..target % INTERVAL {
+            let cmd = decode(&mut r, &mut last, self.physics.revision)?;
+            let step =
+                map.step_course(&self.physics, Some(&self.course), &mut player, &mut io, cmd);
+            ensure!(!step.died && !step.overflow, "invalid practice branch");
+        }
+        Ok(Some((player, io)))
     }
 
     pub(crate) fn sample(&self, tick: u32) -> Option<Sample> {
