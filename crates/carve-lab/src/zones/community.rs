@@ -40,7 +40,7 @@ struct BoxRow {
     dest: Option<[f32; 3]>,
 }
 
-pub(super) fn boxes_json(text: &str) -> Result<(Vec<Zone>, usize)> {
+pub(super) fn boxes_json(text: &str, mode: Mode) -> Result<(Vec<Zone>, usize)> {
     use ZoneKind::*;
     let rows: Vec<BoxRow> = serde_json::from_str(text)?;
     ensure!(
@@ -92,6 +92,11 @@ pub(super) fn boxes_json(text: &str) -> Result<(Vec<Zone>, usize)> {
         let b = Vec3::from(r.point_b);
         ensure!(a.is_finite() && b.is_finite(), "non-finite point");
         let bounds = Bounds::new(a.min(b), a.max(b));
+        let speed_limit = match kind {
+            Start => 350.,
+            AntiPrespeed => r.data as f32,
+            _ => 0.,
+        };
         let meta = ZoneMeta {
             source_id: r.id,
             target: r
@@ -99,7 +104,12 @@ pub(super) fn boxes_json(text: &str) -> Result<(Vec<Zone>, usize)> {
                 .as_str()
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("target too long"))?,
-            phys_clamp: 0.,
+            // Only new starts acquire a ceiling. Never reinterpret saved course bytes.
+            phys_clamp: if kind == Start {
+                courses::start_cap(mode.physics(), mode, speed_limit)
+            } else {
+                0.
+            },
         };
         let spawn = r
             .dest
@@ -128,11 +138,7 @@ pub(super) fn boxes_json(text: &str) -> Result<(Vec<Zone>, usize)> {
             meta,
             brush: 0,
             spawn,
-            speed_limit: match kind {
-                Start => 350.,
-                AntiPrespeed => r.data as f32,
-                _ => 0.,
-            },
+            speed_limit,
         };
         z.validate()?;
         zones.push(z);
@@ -352,7 +358,7 @@ pub fn bulk(maps: &Path, root: &Path, out: Option<&Path>) -> Result<()> {
             let result = (|| -> Result<_> {
                 let text = read(&src)?;
                 checksum = format!("{:x}", Sha256::digest(text.as_bytes()));
-                let (zones, skipped) = boxes_json(&text)?;
+                let (zones, skipped) = boxes_json(&text, Mode::for_map(name))?;
                 rows += skipped;
                 ensure!(skipped == 0, "unsupported rows={skipped}");
                 for track in zones
@@ -445,7 +451,7 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path)?;
                 let zones = if ext == "json" {
-                    boxes_json(&text)?.0
+                    boxes_json(&text, Mode::Bhop)?.0
                 } else {
                     courses::parse(&text)?
                 };
@@ -536,15 +542,115 @@ mod tests {
                        {"id":55,"point_a":[0,2,0],"point_b":[1,3,1],"track":0,"type":"start"},
                        {"id":55,"point_a":[0,0,0],"point_b":[1,1,1],"track":0,"type":"autobhop","target":"test"},
                        {"id":55,"point_a":[0,0,0],"point_b":[1,1,1],"track":0,"type":"nojump"}]"#;
-        let (z, n) = boxes_json(sample)?;
+        let (z, n) = boxes_json(sample, Mode::Surf)?;
         assert_eq!(n, 1);
         assert_eq!(z[0].number, 0);
         assert_eq!(z[1].number, 1);
         assert_eq!(z[2].bounds, z[0].bounds);
         assert_eq!(z[2].meta.source_id, 55);
         assert_eq!(z[2].meta.target.as_str(), "test");
-        assert!(boxes_json(&sample.replace("[1,3,1]", "[1,2,1]")).is_err());
-        assert!(boxes_json(&sample.replace("test", &"a".repeat(65))).is_err());
+        assert!(boxes_json(&sample.replace("[1,3,1]", "[1,2,1]"), Mode::Surf).is_err());
+        assert!(boxes_json(&sample.replace("test", &"a".repeat(65)), Mode::Surf).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn imported_starts_keep_their_mode_specific_launch_policy() -> Result<()> {
+        use carve_bsp::{
+            Entities,
+            collision::{CollisionBuilder, Level, SOLID},
+        };
+        use carve_sim::game::StartPolicy;
+        let mut b = CollisionBuilder::default();
+        b.cuboid(
+            Bounds::new(Vec3::splat(-2000.), Vec3::new(2000., 2000., 0.)),
+            SOLID,
+            0,
+        )?;
+        let map = Map::compile(Level {
+            collision: b.finish(),
+            entities: Entities::parse(
+                br#"{ "classname" "worldspawn" }
+                { "classname" "info_player_terrorist" "origin" "0 0 1" }"#
+                    .to_vec(),
+            )?,
+            models: vec![carve_bsp::Model {
+                bounds: Bounds::new(Vec3::splat(-2000.), Vec3::splat(2000.)),
+                entity: Some(0),
+                origin: Vec3::ZERO,
+                rotation: carve_bsp::Mat3::IDENTITY,
+                head: 0,
+                faces: 0..0,
+            }],
+        })?;
+        let json = r#"[
+            {"id":1,"point_a":[-500,-500,-2],"point_b":[500,500,130],"track":0,"type":"start","dest":[0,0,1]},
+            {"id":2,"point_a":[900,-500,-2],"point_b":[910,500,130],"track":0,"type":"end"}
+        ]"#;
+        for (mode, name, clamp) in [
+            (Mode::Surf, "surf_test", 350.),
+            (Mode::Bhop, "bhop_test", 0.),
+        ] {
+            let (zones, _) = boxes_json(json, mode)?;
+            let cfg = mode.physics();
+            let mut db = Sqlite::memory()?;
+            let id = db.map(name, 42)?;
+            db.replace_zones(id, &zones)?;
+            let mut host = Host::new(&map, cfg, Box::new(db), name, 42, 0)?;
+            assert_eq!(host.courses().source, Source::Saved);
+            let course = host.courses().track(0).context("main")?;
+            assert_eq!(course.zones[0].speed_limit, 350.);
+            assert_eq!(course.zones[0].meta.phys_clamp, clamp);
+            if mode == Mode::Bhop {
+                assert_eq!(course.start_policy(0), StartPolicy::SingleLaunchNoBhop);
+            }
+            let mut r = host.join(&map, "fixture", false)?;
+            host.command(&map, &mut r, "!r")?;
+            for _ in 0..20 {
+                let cmd = r.player.look();
+                host.step(&map, &mut r, cmd)?;
+                if r.player.grounded() {
+                    break;
+                }
+            }
+            assert!(r.player.grounded());
+            if mode == Mode::Surf {
+                let cmd = UserCmd {
+                    buttons: buttons::JUMP,
+                    ..r.player.look()
+                };
+                assert!(host.step(&map, &mut r, cmd)?.movement.jumped);
+            } else {
+                assert!(r.io.start_land_lock);
+            }
+            for _ in 0..if mode == Mode::Surf { 20 } else { 50 } {
+                let mut cmd = UserCmd {
+                    forward: 400.,
+                    buttons: buttons::FORWARD,
+                    ..r.player.look()
+                };
+                if mode == Mode::Surf {
+                    cmd.buttons |= buttons::JUMP;
+                    r.player.velocity.x = 450.;
+                }
+                host.step(&map, &mut r, cmd)?;
+                assert_eq!(r.phase(), carve_plugins::Phase::Ready);
+                assert!(!r.context().invalid_prespeed);
+                if mode == Mode::Surf {
+                    assert!(
+                        (349.99..=350.).contains(&r.player.speed()),
+                        "{:?}",
+                        r.player
+                    );
+                } else {
+                    assert!(r.player.grounded() && !r.io.start_land_lock);
+                    assert!(r.player.speed() <= r.player.style.ground_start_cap(cfg.run_speed));
+                }
+            }
+            if mode == Mode::Bhop {
+                assert!(r.player.speed() >= cfg.run_speed - 1., "{:?}", r.player);
+            }
+        }
         Ok(())
     }
 
@@ -634,7 +740,7 @@ mod tests {
             }
             let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/ref_zones");
             let file = root.join(format!("surf-zones-{}/z/{name}.json", PINS[0].1));
-            let (zones, skipped) = boxes_json(&read(&file)?)?;
+            let (zones, skipped) = boxes_json(&read(&file)?, Mode::Surf)?;
             assert_eq!(skipped, 0);
             let mut db = Sqlite::memory()?;
             let courses = world.apply(name, zones.clone(), Some(&mut db), false)?;

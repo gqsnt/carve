@@ -526,3 +526,40 @@ fn zone_legend_clears_debug_and_preserves_contrast_without_allocating() -> Resul
     assert_eq!(dropped, 0);
     Ok(())
 }
+
+#[test]
+fn all_seven_zone_labels_fit_with_padding() -> Result<()> {
+    use crate::render::actors::ZONE_KEY;
+    assert_eq!(ZONE_KEY.len(), 7);
+    for [w, h] in [[800, 600], [1280, 720], [1920, 1080], [3840, 2160]] {
+        for scale in [0.7, 1., 1.5] {
+            let px = overlay_scale(w, h, scale);
+            let a = Atlas::new(px, false)?;
+            let mut data = Vec::with_capacity(LIMIT);
+            let mut dropped = 0;
+            let mut c = Canvas {
+                a: &a,
+                size: [w as f32 / px, h as f32 / px],
+                halo: true,
+                field: None,
+                data: &mut data,
+                dropped: &mut dropped,
+            };
+            c.rule_legend(&Interface::default());
+            assert_eq!(dropped, 0);
+            let pill = &data[0];
+            assert!((edge(pill) - (w as f32 - 22. * px)).abs() < 1.);
+            assert_eq!(
+                data.len(),
+                1 + ZONE_KEY
+                    .iter()
+                    .map(|(s, _)| 1 + s.chars().count())
+                    .sum::<usize>()
+            );
+            for q in &data[1..] {
+                assert!(origin(q) > origin(pill) + 5. * px && edge(q) < edge(pill) - 5. * px);
+            }
+        }
+    }
+    Ok(())
+}

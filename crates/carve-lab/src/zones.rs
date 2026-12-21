@@ -5,7 +5,7 @@ use carve_bsp::{Bounds, Bsp, Vec3};
 use carve_db::{AdminPort, BoardReader, MAX_ZONES, Sqlite, Zone, ZoneKind};
 use carve_plugins::courses::{self, Courses, Source};
 use carve_sim::{
-    Physics,
+    Mode, Physics,
     game::{Map, Pose},
 };
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
@@ -208,7 +208,7 @@ pub fn import(path: &Path, source: &Path, out: Option<&Path>, replace: bool) -> 
     let (zones, ignored) = match source.extension().and_then(|s| s.to_str()) {
         Some("zones") => (courses::parse(&text)?, 0),
         Some("csv") => boxes(&text, name)?,
-        Some("json") => community::boxes_json(&text)?,
+        Some("json") => community::boxes_json(&text, Mode::for_map(name))?,
         _ => bail!("expected .zones, .json or .csv data file"),
     };
     ensure!(!zones.is_empty(), "empty zone file");

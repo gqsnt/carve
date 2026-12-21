@@ -201,7 +201,7 @@ The two bot observation readers follow the staged Shavit `replay-file.inc` FINAL
 
 Turn binds use the SDK [AdjustYaw convention](https://github.com/ValveSoftware/source-sdk-2013/blob/master/src/game/client/in_main.cpp), including partial key states, the 0.67 walk multiplier and `[mouse].cl_yawspeed` (210°/s). The input turn bit exempts that sample from the advisory yaw signal only. Maintain vertical projection slope `0.75 × tan(fov / 2)` for every aspect ratio. Import reports changed bindings, settings and skipped counts. It exclusively creates a sibling `.bak` or numbered backup before replacing an existing profile.
 
-With surf practice enabled, `!sN` times the initial stage and re-arms an unranked drill 1.5 s after a finish or invalidation. `!sN p` starts unranked immediately. `!stage N` remains single-attempt, `!r` retries and `!m` leaves. Each voting world owns its nominations, RTV and five-minute extension ballots. Detaching a head closes the ballot.
+With surf practice enabled, `!sN` times the initial stage and re-arms an unranked drill 1.5 s after a finish or invalidation. `!sN p` starts unranked immediately. `!stage N` remains single-attempt, `!r` retries and `!m` leaves. Each voting world owns its nominations, RTV and ten-minute extension ballots. Both manual and automatic extensions add to the current lease, bounded by the 16-bit timer. A saturated tail delays rotation by five minutes. A failed elected load retries twice, while a public conflict releases the ballot immediately. Detaching a head closes the ballot.
 
 ### P2 · W1-M05–M07 · Two independent map artifacts
 

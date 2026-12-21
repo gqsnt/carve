@@ -846,11 +846,26 @@ impl Session {
             self.dirty = true;
         }
         if !self.occluded && self.display.visible() && !self.requested && (animate || self.dirty) {
-            if now >= self.next_frame {
+            // WaitUntil yields the CPU until the short tail. Never spin in
+            // menus, when uncapped, or across an earlier simulation wake.
+            let tail = if self.focused && matches!(&self.screen, Screen::Game(p) if !p.paused()) {
+                (self.frame_period / 10).min(Duration::from_micros(180))
+            } else {
+                Duration::ZERO
+            };
+            let wake = self.next_frame.checked_sub(tail).unwrap_or(self.next_frame);
+            let at = Instant::now();
+            if at >= self.next_frame
+                || (at >= wake && deadline.is_none_or(|d| d >= self.next_frame))
+            {
+                while Instant::now() < self.next_frame {
+                    std::hint::spin_loop();
+                }
                 self.requested = true;
                 self.display.window.request_redraw();
             } else {
-                deadline = Some(deadline.map_or(self.next_frame, |at| at.min(self.next_frame)));
+                let frame = if at >= wake { self.next_frame } else { wake };
+                deadline = Some(deadline.map_or(frame, |d| d.min(frame)));
             }
         }
         if instance.is_some() {
@@ -862,6 +877,19 @@ impl Session {
 
     fn event(&mut self, event: WindowEvent, limit: usize) -> Result<bool> {
         use WindowEvent::*;
+        if self.focused
+            && matches!(
+                event,
+                KeyboardInput {
+                    is_synthetic: false,
+                    ..
+                } | MouseInput { .. }
+                    | MouseWheel { .. }
+            )
+            && let Screen::Game(p) = &mut self.screen
+        {
+            p.input_received(Instant::now());
+        }
         let mut button_source = None;
         let mut intent = Intent::None;
         let confirmed = match &self.lobby.dialog {
@@ -1053,6 +1081,7 @@ impl ApplicationHandler for App {
             && let DeviceEvent::MouseMotion { delta } = event
             && let Screen::Game(p) = &mut s.screen
         {
+            p.input_received(Instant::now());
             p.game.controls.motion(delta);
         }
     }

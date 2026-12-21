@@ -8,7 +8,7 @@ use carve_sim::MoveMode;
 
 fn election(play: &mut Play, extend: bool) -> Result<()> {
     let labels: &[(&str, u16)] = if extend {
-        &[("Yes · Reset to 15:00", 3), ("No · Vote next map", 2)]
+        &[("Yes · Extend +10:00", 3), ("No · Vote next map", 2)]
     } else {
         &[
             ("surf_me", 1),

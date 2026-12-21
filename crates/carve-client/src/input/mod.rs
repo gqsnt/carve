@@ -373,6 +373,37 @@ impl Controls {
         }
         [pitch, yaw]
     }
+    /// Read the current mouse delta without consuming it. Project only
+    /// held turn keys up to the next tick, including a partial first press.
+    pub(crate) fn visual_look(
+        &self,
+        mode: carve_sim::Mode,
+        rate: carve_sim::TickRate,
+        fraction: f32,
+    ) -> [f32; 2] {
+        let [pitch, mut yaw] = self.look();
+        if mode == carve_sim::Mode::Surf && self.held & (TURN_LEFT | TURN_RIGHT) != 0 {
+            let weight = |bit| {
+                if self.held & bit == 0 {
+                    0.
+                } else if self.pressed & bit == 0 {
+                    1.
+                } else if self.released & bit != 0 {
+                    0.75
+                } else {
+                    0.5
+                }
+            };
+            let step = rate.dt()
+                * if self.held & SPEED != 0 { 0.67 } else { 1. }
+                * self.bindings.cl_yawspeed;
+            yaw += step * (weight(TURN_LEFT) - weight(TURN_RIGHT)) * fraction;
+            if yaw.abs() > 180. {
+                yaw = (yaw + 180.).rem_euclid(360.) - 180.;
+            }
+        }
+        [pitch, yaw]
+    }
     /// The SDK distinguishes a partial press, a quick tap, and a release
     /// followed by a re-press before the next sampled movement command.
     pub fn sample_mode(

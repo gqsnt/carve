@@ -416,6 +416,7 @@ pub struct Interface {
     pub(crate) hints: [String; 3],
     pub(crate) practice_hints: [String; 4],
     pub(crate) diagnostics: telemetry::Diagnostics,
+    pub(crate) latency: telemetry::Latency,
     last_notice: Option<u32>,
     last_ssj: u64,
     replay: bool,
@@ -450,6 +451,7 @@ impl Default for Interface {
             flow: Default::default(),
             finish: Default::default(),
             diagnostics: Default::default(),
+            latency: Default::default(),
             last_notice: None,
             last_ssj: 0,
             replay: false,
@@ -638,6 +640,10 @@ impl Interface {
                 draws: self.draws,
                 fps: self.fps,
                 network: game.network(),
+                p99_ms: self.latency.percentiles(),
+                catch_up: game.catch_up,
+                correction_units: game.correction_units,
+                camera_cuts: game.camera_cuts,
             };
         }
         self.flow.update(

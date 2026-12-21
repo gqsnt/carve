@@ -1800,13 +1800,13 @@ fn channel_electorate_resets_and_extends_once() -> Result<()> {
     h.command(&m, &mut a, "!extend")?;
     assert_eq!(
         h.take_extension(),
-        Some(std::time::Duration::from_secs(300))
+        Some(std::time::Duration::from_secs(600))
     );
     assert!(h.take_extension().is_none());
     assert!(h.command(&m, &mut a, "!rtv").is_err());
-    h.advance_ballot(now + std::time::Duration::from_secs(299));
+    h.advance_ballot(now + std::time::Duration::from_secs(599));
     assert!(h.command(&m, &mut a, "!rtv").is_err());
-    h.advance_ballot(now + std::time::Duration::from_secs(300));
+    h.advance_ballot(now + std::time::Duration::from_secs(600));
     h.command(&m, &mut a, "!rtv")?;
     Ok(())
 }

@@ -126,6 +126,7 @@ impl Display {
         if self.minimized {
             return Ok(false);
         }
+        let before = std::time::Instant::now();
         let (frame, suboptimal) = match self.surface.get_current_texture() {
             Success(f) => (f, false),
             Suboptimal(f) => (f, true),
@@ -147,6 +148,9 @@ impl Display {
             }
             Validation => bail!("surface validation failed"),
         };
+        if let Screen::Game(play) = screen {
+            play.acquired(before.elapsed());
+        }
         let view = frame.texture.create_view(&Default::default());
         match screen {
             Screen::Game(play) => play.draw(

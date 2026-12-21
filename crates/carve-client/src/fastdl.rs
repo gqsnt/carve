@@ -191,6 +191,62 @@ fn used(dir: &Path) -> Result<u64> {
     }
     Ok(size)
 }
+fn cache_path(dir: &Path, file: &Download) -> PathBuf {
+    dir.join(format!(
+        "{}.{}",
+        carve_sim::manifest::hex(file.sha256),
+        file.format.extension()
+    ))
+}
+
+/// Reserve the entire incoming set before staging its first file. Never
+/// remove a mounted file, another member of this manifest, an unfinished
+/// download, a symlink, or an unrecognized file in the cache directory.
+fn make_room(dir: &Path, quota: u64, needed: u64, keep: &[&Path]) -> Result<()> {
+    ensure!(needed <= quota, "FastDL cache quota exceeded");
+    let mut total = used(dir)?;
+    let limit = quota - needed;
+    if total <= limit {
+        return Ok(());
+    }
+    let mut candidates = Vec::new();
+    let mut evictable = 0u64;
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file()
+            || !matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("bsp" | "cvmap-sim" | "cvmap-vis")
+            )
+            || !path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            || keep.iter().any(|k| k.file_name() == path.file_name())
+        {
+            continue;
+        }
+        let m = entry.metadata()?;
+        candidates.push((m.modified()?, path, m.len()));
+        evictable = evictable.saturating_add(m.len());
+    }
+    // A doomed transfer must not empty the rest of the cache.
+    ensure!(
+        total.saturating_sub(evictable) <= limit,
+        "FastDL cache quota exceeded"
+    );
+    candidates.sort_unstable();
+    for (_, path, len) in candidates {
+        if total <= limit {
+            break;
+        }
+        fs::remove_file(&path)?;
+        total = total.saturating_sub(len);
+    }
+    Ok(())
+}
+
 struct Staged {
     temp: Option<Temp>,
     path: PathBuf,
@@ -212,6 +268,7 @@ pub struct Ready {
 pub(crate) struct Fetch<'a> {
     pub info: ServerInfo,
     pub manifest: &'a Manifest,
+    pub mounted: &'a [PathBuf],
     pub progress: &'a LoadProgress,
 }
 
@@ -240,7 +297,7 @@ impl FastDl {
         file.validate()?;
         ensure!(running(), "download cancelled");
         let digest = carve_sim::manifest::hex(file.sha256);
-        let path = dir.join(format!("{}.{}", digest, file.format.extension()));
+        let path = cache_path(dir, file);
         let quota = u64::from(self.quota_mib) << 20;
         ensure!(file.bytes <= quota, "FastDL cache quota exceeded");
         ensure!(!path.is_symlink(), "linked cache entry");
@@ -310,6 +367,7 @@ impl FastDl {
         let Fetch {
             info,
             manifest,
+            mounted,
             progress,
         } = job;
         ensure!(self.enabled, "FastDL disabled");
@@ -330,6 +388,27 @@ impl FastDl {
             .flatten()
             .try_fold(0u64, |sum, f| sum.checked_add(f.bytes))
             .context("FastDL size overflow")?;
+        let paths = files
+            .iter()
+            .flatten()
+            .map(|f| cache_path(dir, f))
+            .collect::<Vec<_>>();
+        let mut needed = 0u64;
+        for (f, path) in files.iter().flatten().zip(&paths) {
+            f.validate()?;
+            ensure!(!path.is_symlink(), "linked cache entry");
+            if !path.try_exists()? {
+                needed = needed.saturating_add(f.bytes);
+            }
+        }
+        let keep = mounted
+            .iter()
+            .chain(&paths)
+            .chain(&local)
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>();
+        ensure!(running(), "download cancelled");
+        make_room(dir, u64::from(self.quota_mib) << 20, needed, &keep)?;
         progress.begin(total);
         let [visual, bsp, simulation] = files;
         let mut data = Decoded::default();
@@ -352,6 +431,16 @@ impl FastDl {
             used(dir)? <= u64::from(self.quota_mib) << 20,
             "FastDL cache quota exceeded"
         );
+        // Hits count as recent only after verification and admission.
+        for item in [&vis, &bsp, &sim]
+            .into_iter()
+            .flatten()
+            .filter(|s| s.temp.is_none())
+        {
+            if let Ok(file) = OpenOptions::new().write(true).open(&item.path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        }
         let visual = vis.map(Staged::commit).transpose()?;
         let path = match (local, bsp) {
             (Some(p), _) => p,

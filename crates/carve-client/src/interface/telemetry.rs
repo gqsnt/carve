@@ -5,6 +5,62 @@ mod cadence;
 use cadence::{HudCadence, Sample};
 use carve_net::View;
 
+const WINDOW: usize = 256;
+
+/// One bounded window per signal. Input events can be much sparser than frames.
+#[derive(Default)]
+struct Window {
+    values: arrayvec::ArrayVec<u32, WINDOW>,
+    cursor: usize,
+}
+impl Window {
+    fn push(&mut self, sample: Duration) {
+        let us = sample.as_micros().min(u128::from(u32::MAX)) as u32;
+        if self.values.is_full() {
+            self.values[self.cursor] = us;
+            self.cursor = (self.cursor + 1) % WINDOW;
+        } else {
+            self.values.push(us);
+        }
+    }
+    fn p99_ms(&self) -> f32 {
+        if self.values.is_empty() {
+            return 0.;
+        }
+        let mut samples = self.values.clone();
+        let rank = (samples.len() * 99).div_ceil(100) - 1;
+        *samples.select_nth_unstable(rank).1 as f32 * 0.001
+    }
+}
+#[derive(Default)]
+pub(crate) struct Latency {
+    frame: Window,
+    input: Window,
+    acquire: Window,
+    last_event: Option<std::time::Instant>,
+}
+impl Latency {
+    pub fn input(&mut self, now: std::time::Instant) {
+        self.last_event = Some(now);
+    }
+    pub fn prepare(&mut self, now: std::time::Instant, wait: Duration) {
+        if let Some(at) = self.last_event.take() {
+            self.input.push(now.saturating_duration_since(at));
+        }
+        self.acquire.push(wait);
+    }
+    pub fn presented(&mut self, elapsed: Duration) {
+        self.frame.push(elapsed);
+    }
+    pub fn percentiles(&self) -> [f32; 3] {
+        [
+            self.frame.p99_ms(),
+            self.input.p99_ms(),
+            self.acquire.p99_ms(),
+        ]
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     pub revision: u64,
@@ -13,6 +69,10 @@ pub(crate) struct Diagnostics {
     pub draws: usize,
     pub fps: f32,
     pub network: Option<(carve_net::NetworkStats, Duration)>,
+    pub p99_ms: [f32; 3],
+    pub catch_up: u64,
+    pub correction_units: f32,
+    pub camera_cuts: u64,
 }
 use carve_sim::{Physics, Weapon, game::Step};
 use std::time::Duration;
@@ -516,4 +576,23 @@ mod tests {
         tick(&mut f, &v, false, 150);
         close(f.weapon(), 0.);
     }
+}
+
+#[test]
+fn latency_ring_is_bounded_and_allocation_free() {
+    let mut latency = Latency::default();
+    let now = std::time::Instant::now();
+    let allocations = allocation_counter::measure(|| {
+        for i in 1..=512 {
+            let d = Duration::from_millis(i);
+            latency.input(now);
+            latency.prepare(now + d, d);
+            latency.presented(d);
+        }
+        for p in latency.percentiles() {
+            assert!((p - 510.).abs() < 0.001);
+        }
+    });
+    assert_eq!(allocations.count_total, 0);
+    assert_eq!(latency.input.values.len(), WINDOW);
 }

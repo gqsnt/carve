@@ -151,6 +151,7 @@ pub struct Level {
 pub struct Options {
     pub progress: std::sync::Arc<crate::loading::LoadProgress>,
     pub profile: Profile,
+    pub(crate) mounted: Vec<PathBuf>,
     pub page: Page,
     pub maps_dir: PathBuf,
     pub props_dir: Option<PathBuf>,
@@ -341,6 +342,7 @@ impl Options {
             #[cfg(any(test, feature = "qualification"))]
             capture: Default::default(),
             page: Page::Home,
+            mounted: vec![],
             progress: Default::default(),
             profile,
         };
@@ -850,6 +852,7 @@ impl Options {
                     &cache.join("fastdl"),
                     local,
                     crate::fastdl::Fetch {
+                        mounted: &self.mounted,
                         info,
                         manifest,
                         progress: &self.progress,

@@ -193,6 +193,9 @@ impl Transfer {
         };
         let route = lease.context("missing Hub grant")?.preflight(offer);
         let mut options = options.clone();
+        if let Source::World(p) = source {
+            options.mounted.clone_from(&p.mounted);
+        }
         let progress = Arc::new(LoadProgress::default());
         options.progress = progress.clone();
         // An explicit CLI BSP or cache pins the initial join only.

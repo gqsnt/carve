@@ -180,9 +180,19 @@ impl ServerRuntime {
         }
     }
     pub(super) fn failed(&mut self, i: usize, name: &str, now: Instant, why: anyhow::Error) {
+        self.abort_rotation(i, name, now, why, true);
+    }
+    fn abort_rotation(
+        &mut self,
+        i: usize,
+        name: &str,
+        now: Instant,
+        why: anyhow::Error,
+        retryable: bool,
+    ) {
         eprintln!("Hub could not load {name}  {why:#}");
         self.retire_preload(i);
-        if let Some(plan) = self.channels[i].abort(now, &self.rotation.config.hub) {
+        if let Some(plan) = self.channels[i].abort(now, &self.rotation.config.hub, retryable) {
             self.outcome(i, plan.ack, false);
         }
         self.project_access(i, true);
@@ -397,14 +407,13 @@ impl ServerRuntime {
             })
             .map(|(index, _)| index)
             .collect();
-        let reset_seconds = self.config().rotation_seconds as u16;
         let remaining = lease.saturating_duration_since(now).as_secs();
         let election = self.worlds[j]
             .guarded(|w| {
                 let server = &mut w.game.server;
                 server
                     .host
-                    .start_extend_vote(&available, reset_seconds, remaining)
+                    .start_extend_vote(&available, remaining)
                     .then(|| server.host.ballot().election_id())
             })
             .flatten();
@@ -515,7 +524,13 @@ impl ServerRuntime {
         } else if !self.loading(Purpose::Rotate(i)) {
             if ch.target.public() && self.busy(&plan.map, None) {
                 let name = plan.map.clone();
-                self.failed(i, &name, now, anyhow::anyhow!("map public elsewhere"));
+                self.abort_rotation(
+                    i,
+                    &name,
+                    now,
+                    anyhow::anyhow!("map public elsewhere"),
+                    false,
+                );
             } else if self.head(i).is_some()
                 && self.reservations().filter(|r| r.slot == Slot::Tail).count()
                     >= self.config().tail_reserve

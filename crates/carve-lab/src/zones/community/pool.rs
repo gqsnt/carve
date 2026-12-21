@@ -2,7 +2,6 @@
 //! gameplay identity and compiled volumes in memory between maps.
 use super::*;
 use carve_db::{Hash, MapId, MapTier, Store};
-use carve_sim::Mode;
 use std::{
     ffi::OsString,
     path::{Component, PathBuf},
@@ -59,7 +58,7 @@ fn validated_zones(world: &World, mode: Mode, root: &Path, path: &Path) -> Resul
         file.starts_with(root) && file.is_file(),
         "zone file escapes manifest folder"
     );
-    let (zones, unsupported) = boxes_json(&read(&file)?)?;
+    let (zones, unsupported) = boxes_json(&read(&file)?, mode)?;
     ensure!(unsupported == 0, "unsupported rows={unsupported}");
     ensure!(!zones.is_empty(), "no supported zones");
     let courses = world.validate(mode, zones)?;

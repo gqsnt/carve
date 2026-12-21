@@ -991,18 +991,9 @@ impl Host {
     pub fn vote_prompt(&self, viewer: PlayerId) -> Option<mapvote::VotePrompt<'_>> {
         self.ballot.prompt(viewer)
     }
-    pub fn start_extend_vote(
-        &mut self,
-        available: &[usize],
-        reset_seconds: u16,
-        remaining_secs: u64,
-    ) -> bool {
-        self.ballot.start_extend_vote(
-            &mut self.shared.catalog(),
-            available,
-            reset_seconds,
-            remaining_secs,
-        )
+    pub fn start_extend_vote(&mut self, available: &[usize], remaining_secs: u64) -> bool {
+        self.ballot
+            .start_extend_vote(&mut self.shared.catalog(), available, remaining_secs)
     }
     /// The runtime supplies the same monotonic clock as the channel lease.
     pub fn advance_ballot(&mut self, now: std::time::Instant) {
@@ -1011,7 +1002,7 @@ impl Host {
         }
     }
     pub fn take_extension(&mut self) -> Option<std::time::Duration> {
-        let mapvote::BallotDecision::Extend = self.ballot.pending()? else {
+        let mapvote::BallotDecision::Extend { .. } = self.ballot.pending()? else {
             return None;
         };
         self.ballot.take();

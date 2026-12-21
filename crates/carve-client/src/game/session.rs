@@ -32,11 +32,14 @@ pub(crate) struct Update {
     pub view: View,
     pub adjust: Adjust,
     pub pacing: f64,
+    pub age: Duration,
 }
 
 /// Ghosts and moving platforms follow one clock, sampled once per poll.
 pub(crate) enum PoseClock {
-    Input,
+    /// Completed simulation ticks since the last distinct cursor.
+    Input(u8),
+    /// Wall time since the snapshot that moved the cursor, in ticks.
     Snapshot(f32),
 }
 
@@ -45,7 +48,6 @@ pub(super) trait SessionLink: Send {
     fn seek_ready(&self) -> bool;
     fn send_command(&mut self, line: &str) -> bool;
     fn poll_view(&mut self, map: &Map, show_scores: bool) -> Result<Option<Update>>;
-    fn pose_clock(&self) -> PoseClock;
     fn can_pause(&self) -> bool;
     fn committing(&self) -> bool {
         false
@@ -222,9 +224,6 @@ impl SessionLink for Practice {
         // Input and authority advance together in-process.
         Ok(None)
     }
-    fn pose_clock(&self) -> PoseClock {
-        PoseClock::Input
-    }
     fn can_pause(&self) -> bool {
         true
     }
@@ -376,7 +375,6 @@ struct Online {
     remote: Remote,
     commands: VecDeque<Text>,
     names: Names,
-    fraction: f32,
 }
 
 pub(super) fn online(remote: Remote) -> Box<dyn SessionLink> {
@@ -384,7 +382,6 @@ pub(super) fn online(remote: Remote) -> Box<dyn SessionLink> {
         remote,
         commands: VecDeque::with_capacity(CAPACITY),
         names: Names::new(),
-        fraction: 1.,
     })
 }
 
@@ -421,7 +418,7 @@ impl SessionLink for Online {
     fn poll_view(&mut self, map: &Map, show_scores: bool) -> Result<Option<Update>> {
         let r = &mut self.remote;
         let adjust = r.poll(map)?;
-        self.fraction = (r.age().as_secs_f32() / r.physics.rate.dt()).min(1.);
+        let age = r.age();
         let view = r.view();
         if r.transition().is_none() {
             if let Some(page) = self.names.observe(r.scores(), view.focus, show_scores) {
@@ -434,10 +431,8 @@ impl SessionLink for Online {
             view,
             adjust,
             pacing: r.client.pacing(),
+            age,
         }))
-    }
-    fn pose_clock(&self) -> PoseClock {
-        PoseClock::Snapshot(self.fraction)
     }
     fn can_pause(&self) -> bool {
         false
@@ -573,7 +568,6 @@ impl SessionLink for Online {
             return Ok(None);
         }
         self.commands.clear();
-        self.fraction = 1.;
         Ok(Some((self.remote.physics, self.remote.view())))
     }
 }

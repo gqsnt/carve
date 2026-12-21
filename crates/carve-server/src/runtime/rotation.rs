@@ -4,6 +4,8 @@
 use super::*;
 use carve_plugins::mapvote::{BallotAccess, BallotDecision, EXTENSION};
 
+const DELAY_EXTENSION: Duration = Duration::from_secs(300);
+const MAX_RETRIES: u8 = 2;
 const VOTE_LEAD_SECONDS: u32 = 180;
 const MIN_AUTO_VOTE_ROOM: u32 = 65;
 
@@ -20,6 +22,7 @@ enum Election {
 }
 
 pub(super) struct RotationPlan {
+    retries: u8,
     pub cursor: usize,
     pub map: String,
     pub due: Instant,
@@ -158,6 +161,7 @@ impl ChannelRotation {
             _ => None,
         };
         self.planned = Some(RotationPlan {
+            retries: 0,
             cursor: 0,
             map,
             due,
@@ -170,14 +174,10 @@ impl ChannelRotation {
     pub fn consume(&mut self, decision: BallotDecision, now: Instant, cfg: &Config) {
         let Some(lease) = self.lease else { return };
         match decision {
-            BallotDecision::Extend => {
-                self.lease = Some((lease + EXTENSION).min(now + seconds(u32::from(u16::MAX))));
-                self.election = Election::Armed;
-            }
-            BallotDecision::ResetLease { election_id }
-                if self.election == Election::Running(election_id) =>
+            BallotDecision::Extend { election_id }
+                if election_id.is_none_or(|id| self.election == Election::Running(id)) =>
             {
-                self.lease = Some(now + seconds(cfg.rotation_seconds));
+                self.lease = Some((lease + EXTENSION).min(now + seconds(u32::from(u16::MAX))));
                 self.election = Election::Armed;
             }
             BallotDecision::Select {
@@ -220,19 +220,22 @@ impl ChannelRotation {
         if plan.due > now + countdown || self.retry > now {
             return false;
         }
-        plan.due = now + EXTENSION.max(countdown);
+        plan.due = now + DELAY_EXTENSION.max(countdown);
         self.lease = Some(plan.due);
         self.retry = now + seconds(1);
         true
     }
     /// Preserve the winning generation and consent set across recoverable
     /// failures. Staff commands instead receive a terminal durable outcome.
-    pub fn abort(&mut self, now: Instant, cfg: &Config) -> Option<RotationPlan> {
+    pub fn abort(&mut self, now: Instant, cfg: &Config, retryable: bool) -> Option<RotationPlan> {
         self.retry = now + seconds(10);
         if let Some(plan) = self.planned.as_mut()
+            && retryable
             && plan.election.is_some()
             && self.head.is_some()
+            && plan.retries < MAX_RETRIES
         {
+            plan.retries += 1;
             self.ticket = self.ticket.wrapping_add(1);
             plan.ready = None;
             plan.cursor = 0;
@@ -269,10 +272,10 @@ mod tests {
             now,
         );
         ch.activate(11, 0, now, 900);
-        ch.consume(BallotDecision::Extend, now, &cfg);
-        assert_eq!(ch.lease(), Some(now + seconds(1200)));
+        ch.consume(BallotDecision::Extend { election_id: None }, now, &cfg);
+        assert_eq!(ch.lease(), Some(now + seconds(1500)));
         ch.activate(11, 0, now, 65_500);
-        ch.consume(BallotDecision::Extend, now, &cfg);
+        ch.consume(BallotDecision::Extend { election_id: None }, now, &cfg);
         assert_eq!(ch.lease(), Some(now + seconds(65_535)));
         ch.select("winner".to_owned(), now, Some(1), None);
         let old = ch.ticket();

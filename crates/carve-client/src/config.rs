@@ -116,6 +116,8 @@ pub struct ClientAuth {
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
     pub diagnostics: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spectate_smooth: bool,
     pub name: String,
     pub game: Option<PathBuf>,
     pub maps_dir: Option<PathBuf>,
@@ -158,6 +160,7 @@ impl Default for ClientConfig {
         Self {
             name: "runner".into(),
             diagnostics: false,
+            spectate_smooth: false,
             game: None,
             maps_dir: None,
             maps: Default::default(),

@@ -1769,7 +1769,7 @@ fn empty_lazy_head_discards_final_vote_before_wake() -> Result<()> {
 }
 
 #[test]
-fn pre_end_extend_vote_resets_lease_or_triggers_map_vote() -> Result<()> {
+fn pre_end_extend_vote_adds_ten_minutes_or_triggers_map_vote() -> Result<()> {
     let (_f, mut c) = fleet()?;
     c.hub.rotation_seconds = 900;
     c.hub.countdown_seconds = 15;
@@ -1795,18 +1795,18 @@ fn pre_end_extend_vote_resets_lease_or_triggers_map_vote() -> Result<()> {
         .vote_prompt(account)
         .context("missing extend vote")?;
     assert!(prompt.extend && prompt.count == 2);
-    assert_eq!(prompt.options[0].label.as_str(), "Yes · Reset to 15:00");
+    assert_eq!(prompt.options[0].label.as_str(), "Yes · Extend +10:00");
 
     let old_click = format!("!vote extend 1 {}", prompt.election_id);
-    // Vote Yes (!1): resets map lease back to full 900s!
+    // Vote Yes (!1): adds ten minutes to the existing lease.
     h.world_mut(0).command(slot, "!1")?;
     h.schedule(at_3min + seconds(1))?;
     assert!(h.status(0).state.active());
     let extended = h.channel(0).lease.context("missing channel lease")?;
-    assert!(extended >= at_3min + seconds(890));
+    assert_eq!(extended, lease + seconds(600));
     assert!(h.world(0).vote_prompt(account).is_none());
     assert_eq!(h.world(0).map_timer.kind, carve_net::MapTimerKind::Active);
-    assert!(h.world(0).map_timer.seconds >= 890);
+    assert_eq!(h.world(0).map_timer.seconds, 778);
 
     // Advance to 3 min before the new lease -> Extend vote opens again.
     let at_next_3min = extended - seconds(179);
@@ -2020,8 +2020,8 @@ fn transfer_admission_panic_leaves_sibling_channels_and_exchange_budgets_intact(
 }
 
 #[test]
-fn reset_vote_displays_the_exact_lease_up_to_the_timer_limit() -> Result<()> {
-    for (duration, label) in [(901, "15:01"), (65_535, "1092:15")] {
+fn extend_vote_adds_the_same_time_up_to_the_timer_limit() -> Result<()> {
+    for duration in [901, 65_535] {
         let (_f, mut c) = fleet()?;
         c.hub.channels.truncate(1);
         c.hub.channels[0].lease_offset = 0;
@@ -2032,14 +2032,11 @@ fn reset_vote_displays_the_exact_lease_up_to_the_timer_limit() -> Result<()> {
         let t = h.channel(0).lease.context("lease")? - seconds(180);
         h.schedule(t)?;
         let prompt = h.world(0).vote_prompt(viewer).context("vote")?;
-        assert_eq!(
-            prompt.options[0].label.as_str(),
-            format!("Yes · Reset to {label}")
-        );
+        assert_eq!(prompt.options[0].label.as_str(), "Yes · Extend +10:00");
         h.world_mut(0).command(p, "!1")?;
         h.schedule(t)?;
-        assert_eq!(h.channel(0).lease, Some(t + seconds(duration)));
-        assert_eq!(u32::from(h.world(0).map_timer.seconds), duration);
+        assert_eq!(h.channel(0).lease, Some(t + seconds(780)));
+        assert_eq!(h.world(0).map_timer.seconds, 780);
         assert!(
             h.world(0)
                 .session(p)
@@ -2047,7 +2044,7 @@ fn reset_vote_displays_the_exact_lease_up_to_the_timer_limit() -> Result<()> {
                 .runner
                 .latest_notice()
                 .text
-                .ends_with(label)
+                .ends_with("+10:00")
         );
     }
     Ok(())
@@ -2138,5 +2135,69 @@ fn rtv_winner_and_consent_survive_tail_delay_and_failed_preload() -> Result<()> 
     h.schedule(due)?;
     assert_eq!(h.world(h.head(0).context("head")?).arena.name, MAPS[3]);
     assert!(h.channel(0).due.is_none());
+    Ok(())
+}
+
+#[test]
+fn elected_missing_map_unlocks_after_three_failed_loads() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let p = h.world_mut(0).join("voter", false)?;
+    h.world_mut(0).command(p, "!nominate epsilon")?;
+    h.world_mut(0).command(p, "!rtv")?;
+    fs::write(
+        f.0.join(format!("{}.cvmap-sim", MAPS[3])),
+        b"broken fixture",
+    )?;
+    let start = Instant::now();
+    for n in 0..3 {
+        let t = start + seconds(n * 10);
+        wait(&mut h, t, |h| h.snapshot().loading)?;
+        wait(&mut h, t, |h| !h.snapshot().loading)?;
+        if n < 2 {
+            assert!(h.channel(0).due.is_some());
+            assert!(h.world_mut(0).command(p, "!extend").is_err());
+        } else {
+            assert_eq!(
+                h.channel(0).lease,
+                Some(t + seconds(h.config().rotation_seconds))
+            );
+        }
+    }
+    assert!(h.channel(0).due.is_none());
+    assert!(h.channel(0).election.is_none());
+    h.schedule(start + seconds(31))?;
+    assert!(!h.snapshot().loading);
+    h.world_mut(0).command(p, "!extend")?;
+    Ok(())
+}
+
+#[test]
+fn elected_public_map_conflict_releases_the_ballot_immediately() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    c.hub.channels.truncate(2);
+    c.hub.channels[0].pool = Pool::NamedCycle(vec![
+        "bhop_2easy".into(),
+        "bhop_eazy_v2".into(),
+        "bhop_lego2".into(),
+    ]);
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let p = h.world_mut(0).join("voter", false)?;
+    h.world_mut(0).command(p, "!nominate lego2")?;
+    h.world_mut(0).command(p, "!rtv")?;
+    let now = Instant::now();
+    let other = h.load(1, "bhop_lego2")?;
+    h.mount(1, other, Lifecycle::Active, now)?;
+    h.schedule(now)?;
+    assert!(h.channel(0).due.is_none() && h.channel(0).election.is_none());
+    assert_eq!(
+        h.channel(0).lease,
+        Some(now + seconds(h.config().rotation_seconds))
+    );
+    assert!(!h.snapshot().loading);
+    h.world_mut(0).command(p, "!nominate eazy_v2")?;
+    h.world_mut(0).command(p, "!rtv")?;
+    h.schedule(now + seconds(11))?;
+    assert!(h.channel(0).election.is_some() && h.channel(0).due.is_some());
     Ok(())
 }

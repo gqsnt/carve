@@ -429,6 +429,7 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
             &cache,
             None,
             Fetch {
+                mounted: &[],
                 info,
                 manifest: &manifest,
                 progress: &LoadProgress::default(),
@@ -446,6 +447,7 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
                     &cache,
                     None,
                     Fetch {
+                        mounted: &[],
                         info,
                         manifest: &unsafe_source,
                         progress: &LoadProgress::default(),
@@ -464,6 +466,7 @@ fn visual_pair_with_no_bsp_checks_rights_before_activation() -> Result<()> {
                         &cache,
                         None,
                         Fetch {
+                            mounted: &[],
                             info,
                             manifest: &wrong,
                             progress: &LoadProgress::default()
@@ -1118,4 +1121,35 @@ fn headers_and_body_have_distinct_stall_limits() {
         Some(Duration::from_secs(10))
     );
     assert_eq!(a.config().timeout_per_read(), Some(Duration::from_secs(5)));
+}
+
+#[test]
+fn quota_evicts_oldest_verified_artifacts_only() -> Result<()> {
+    let dir = directory()?;
+    let put = |name: &str, time| -> Result<_> {
+        let path = dir.join(name);
+        let mut f = File::create(&path)?;
+        f.write_all(&[0; 100])?;
+        f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(time))?;
+        Ok(path)
+    };
+    let artifact = |id, ext: &str, time| put(&format!("{id:064x}.{ext}"), time);
+    let active = artifact(1, "bsp", 1)?;
+    let staged = put(".download.42.part", 2)?;
+    let other = put("user.bsp", 3)?;
+    let selected = artifact(2, "cvmap-sim", 4)?;
+    let latest = artifact(3, "cvmap-vis", 30)?;
+    let oldest = artifact(4, "bsp", 10)?;
+    let second = artifact(5, "cvmap-sim", 20)?;
+    let pins = [active.as_path(), selected.as_path()];
+    assert!(make_room(&dir, 700, 701, &pins).is_err());
+    assert!(make_room(&dir, 700, 301, &pins).is_err());
+    assert_eq!(used(&dir)?, 700);
+    make_room(&dir, 700, 100, &pins)?;
+    assert!(!oldest.exists() && second.exists() && latest.exists());
+    make_room(&dir, 700, 201, &pins)?;
+    assert!(!second.exists() && !latest.exists());
+    assert!(active.exists() && staged.exists() && selected.exists() && other.exists());
+    assert_eq!(used(&dir)?, 400);
+    Ok(())
 }

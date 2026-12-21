@@ -44,6 +44,7 @@ pub struct Play {
     pub fov: f32,
     #[cfg(any(test, feature = "qualification"))]
     pub eye: Option<[f32; 5]>,
+    mounted: Vec<std::path::PathBuf>,
     presence: crate::presence::Publisher,
     address: Option<std::net::SocketAddr>,
     frames: u32,
@@ -443,12 +444,14 @@ impl PreparedScene {
             Arc::ptr_eq(&play.game.arena, &self.arena),
             "wrong destination"
         );
+        play.mounted = mounted_paths(&self.level);
         play.world = self.world;
         play.hud = self.hud;
         play.actors = self.actors;
         play.size = self.size;
         play.ui.arrive(&mut play.game);
         play.ui.configure_hud(&mut play.game, o.profile.data.hud)?;
+        play.game.spectate_smooth = o.profile.data.spectate_smooth;
         play.game.set_ssj(o.profile.data.ssj)?;
         play.ui.chat.sync(&mut play.game)?;
         play.presence.update(&play.game, play.address);
@@ -529,6 +532,7 @@ impl PreparedScene {
         Ok(play)
     }
     fn build(self, o: &Options, mut game: Game) -> Result<Play> {
+        let mounted = mounted_paths(&self.level);
         let Self {
             world,
             hud,
@@ -554,6 +558,7 @@ impl PreparedScene {
         }
 
         ui.chat.cfg = o.profile.data.chat.clone();
+        game.spectate_smooth = o.profile.data.spectate_smooth;
         game.set_ssj(o.profile.data.ssj)?;
         ui.chat.sync(&mut game)?;
         ui.configure_hud(&mut game, o.profile.data.hud)?;
@@ -575,6 +580,7 @@ impl PreparedScene {
             fov: o.fov,
             #[cfg(any(test, feature = "qualification"))]
             eye: o.capture.camera,
+            mounted,
             presence: Default::default(),
             address: o.connect,
             frames: 0,
@@ -583,6 +589,14 @@ impl PreparedScene {
         })
     }
 }
+fn mounted_paths(level: &Level) -> Vec<std::path::PathBuf> {
+    std::iter::once(&level.path)
+        .chain(&level.cooked)
+        .chain(&level.visual)
+        .cloned()
+        .collect()
+}
+
 impl Play {
     pub fn address(&self) -> Option<std::net::SocketAddr> {
         self.address
@@ -670,6 +684,7 @@ impl Play {
         #[cfg(feature = "audio")]
         menu.apply_audio(self.game.sound.as_deref_mut());
         self.fov = menu.options.fov;
+        self.game.spectate_smooth = menu.options.profile.data.spectate_smooth;
         self.world.set_exposure(menu.options.exposure);
         menu.sync(&mut self.game);
     }
@@ -695,6 +710,13 @@ impl Play {
         self.draw(gpu, color, depth, None)
     }
 
+    pub fn input_received(&mut self, now: Instant) {
+        self.ui.latency.input(now);
+    }
+    pub fn acquired(&mut self, wait: Duration) {
+        self.game.acquire_wait = wait;
+    }
+
     pub fn draw(
         &mut self,
         gpu: &Gpu,
@@ -711,6 +733,10 @@ impl Play {
         gpu: &Gpu,
         settings: Option<&crate::lobby::Lobby>,
     ) -> Result<()> {
+        // Called after swapchain acquisition, including on the native path.
+        self.ui
+            .latency
+            .prepare(Instant::now(), self.game.acquire_wait);
         let camera = self.camera();
         self.world.sync_brushes(gpu, &self.game);
         self.world.prepare(gpu, camera);
@@ -786,6 +812,7 @@ impl Play {
         Ok(id)
     }
     pub fn presented(&mut self, dt: Duration) {
+        self.ui.latency.presented(dt);
         if let Some(then) = self.committed.take() {
             println!(
                 "Transferred  {}  {:.1} ms from Commit  device_opens={}",

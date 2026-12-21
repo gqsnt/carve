@@ -64,13 +64,19 @@ impl Canvas<'_> {
     }
     fn rule_legend(&mut self, ui: &Interface) {
         use crate::render::actors::ZONE_KEY;
-        let x = self.size[0] - 200.;
-        let y = if ui.debug { 116. } else { 22. };
+        let w = 38.
+            + ZONE_KEY
+                .iter()
+                .map(|(name, _)| self.width(Body, name))
+                .fold(0., f32::max)
+            + 18.;
+        let x = self.size[0] - w - 22.;
+        let y = if ui.debug { 210. } else { 22. };
         let row = 27.;
         let halo = self.halo;
         self.halo = false;
         self.rect(
-            [x, y, 178., 18. + row * ZONE_KEY.len() as f32],
+            [x, y, w, 18. + row * ZONE_KEY.len() as f32],
             10.,
             theme::BACKDROP,
         );
@@ -168,6 +174,26 @@ impl Canvas<'_> {
         self.right(Mono, &first, x - 16., 43., PAPER);
         self.right(Mono, &pos, x - 16., 65., SUB);
         self.right(Mono, &net, x - 16., 87., MINT);
+        let [frame, input, acquire] = stats.p99_ms;
+        let replayed = stats.network.map_or(0, |(s, _)| s.replayed);
+        for (i, line) in [
+            label!("Frame p99 {frame:.2} ms   Acquire wait p99 {acquire:.2} ms"),
+            label!("Input → prepare p99 {input:.2} ms"),
+            label!(
+                "Catch-up ticks {}   Camera cuts {}",
+                stats.catch_up,
+                stats.camera_cuts
+            ),
+            label!(
+                "Prediction correction {:.2} u   Replayed commands {replayed}",
+                stats.correction_units
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.right(Mono, &line, x - 16., 109. + i as f32 * 22., SUB);
+        }
     }
 
     fn zone_editor(&mut self, ui: &Interface) {

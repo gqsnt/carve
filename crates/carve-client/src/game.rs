@@ -1,4 +1,5 @@
 //! Tick and camera bridge shared by windowed and offscreen play.
+mod interpolation;
 mod names;
 mod session;
 mod ssj;
@@ -57,11 +58,18 @@ pub struct Game {
     pub ticks: u64,
     pub overflows: u64,
     pub stalls: u64,
+    pub(crate) camera_cuts: u64,
+    pub(crate) catch_up: u64,
+    pub(crate) correction_units: f32,
+    pub(crate) acquire_wait: Duration,
     local_generation: u64,
     elapsed: Duration,
     interval: Duration,
     from_eye: Vec3,
     correction: Vec3,
+    pose_clock: PoseClock,
+    pub(crate) spectate_smooth: bool,
+    live: interpolation::Live,
     ghosts: [Option<Avatar>; 2],
     from_height: u16,
     from_offsets: Offsets,
@@ -120,6 +128,13 @@ impl Game {
             #[cfg(test)]
             test_hub: None,
             arena,
+            pose_clock: if link.can_pause() {
+                PoseClock::Input(0)
+            } else {
+                PoseClock::Snapshot(1.)
+            },
+            spectate_smooth: false,
+            live: Default::default(),
             link,
             physics,
             controls: Controls::new(binds, view.player.pitch, view.player.yaw),
@@ -131,6 +146,10 @@ impl Game {
             last_step: Step::default(),
             ticks: 0,
             stalls: 0,
+            camera_cuts: 0,
+            catch_up: 0,
+            correction_units: 0.,
+            acquire_wait: Duration::ZERO,
             overflows: 0,
             local_generation: 1,
             elapsed: Duration::ZERO,
@@ -489,7 +508,11 @@ impl Game {
             && let Some(view) = self.view.hud.watching
             && let Some(bot) = self.ghosts()[usize::from(!view.world)]
         {
-            let height = if view.eye == 0 {
+            let height = if let Some((_, height)) = self.buffered()
+                && height > 0.
+            {
+                height
+            } else if view.eye == 0 {
                 // Older ghosts have only a stance, no measured head height.
                 let natural = if bot.ducked {
                     self.physics.body.duck_eye()
@@ -523,7 +546,14 @@ impl Game {
                 fov,
             };
         }
-        let [pitch, yaw] = self.controls.look();
+        // The native surface may have blocked after the last advance.
+        // Late-latch the raw mouse and turn projection only, never UserCmd.
+        let fraction = (self.fraction()
+            + self.acquire_wait.as_secs_f32() / self.interval.as_secs_f32())
+        .min(1.);
+        let [pitch, yaw] = self
+            .controls
+            .visual_look(self.mode(), self.physics.rate, fraction);
         let eye = self.from_eye.lerp(self.view.player.eye(), self.fraction()) + self.correction;
         Camera {
             eye,
@@ -541,10 +571,15 @@ impl Game {
         }
         // The predicting client's next input can occur before the next
         // remote pose arrives. Do not rewind a ghost on that boundary.
-        match self.link.pose_clock() {
-            PoseClock::Input => self.fraction(),
+        let ticks = match self.pose_clock {
+            PoseClock::Input(held) => f32::from(held) + self.fraction(),
             PoseClock::Snapshot(t) => t,
-        }
+        };
+        let duration = self
+            .view
+            .playback
+            .map_or(1., |p| (4. / f32::from(p.quarters)).max(1.));
+        (ticks / duration).min(1.)
     }
 
     pub fn tools(&self) -> Option<carve_net::tools::Tools> {
@@ -571,12 +606,21 @@ impl Game {
 
     pub fn ghosts(&self) -> [Option<Avatar>; 2] {
         let f = self.ghost_fraction();
-        std::array::from_fn(|i| {
+        let mut ghosts = std::array::from_fn(|i| {
             self.view.ghosts[i].map(|b| self.ghosts[i].map_or(b, |a| a.between(b, f)))
-        })
+        });
+        if let Some((bot, _)) = self.buffered()
+            && let Some(w) = self.view.hud.watching
+        {
+            ghosts[usize::from(!w.world)] = Some(bot);
+        }
+        ghosts
     }
 
     fn cut(&mut self, aim: bool) {
+        self.live = Default::default();
+        self.camera_cuts += 1;
+        self.correction_units = 0.;
         if self.view.hud.watching.is_none() {
             self.ssj.cut();
         }
@@ -591,7 +635,7 @@ impl Game {
             self.controls.aim(player.pitch, player.yaw);
         }
     }
-    fn poll(&mut self) -> Result<()> {
+    fn poll(&mut self, delta: Duration) -> Result<()> {
         let watching = self.arena.map.has_movers() && self.view.hud.watching.is_some();
         let offsets = watching.then(|| self.offsets());
         if let Some(update) = self
@@ -610,13 +654,7 @@ impl Game {
                 );
             }
             self.interval = self.physics.rate.interval().mul_f64(update.pacing);
-            if previous.tick != self.view.tick {
-                if let Some(old) = offsets {
-                    self.from_offsets = old;
-                }
-                self.ghosts = previous.ghosts;
-                self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
-            }
+            self.update_poses(&previous, offsets, Some((update.age, delta)));
             self.observe_local_transition(&previous);
             if self.view.hud.watching.is_some() {
                 // A fresh authoritative pose can arrive between input ticks.
@@ -629,6 +667,7 @@ impl Game {
             } else if !adjust.matched {
                 // Smooth a small rewind only on screen. Both endpoints
                 // of the camera segment move together on the correction.
+                self.correction_units = adjust.offset.length();
                 self.from_eye -= adjust.offset;
                 self.correction = (self.correction + adjust.offset).clamp_length_max(64.);
             }
@@ -649,16 +688,17 @@ impl Game {
         let previous = self.view;
         self.from_eye = previous.player.eye();
         self.last_input = cmd;
-        let synchronous = matches!(self.link.pose_clock(), PoseClock::Input);
-        if self.arena.map.has_movers() && (previous.hud.watching.is_none() || synchronous) {
-            self.from_offsets = self.offsets();
-        }
-        if synchronous {
-            self.ghosts = previous.ghosts;
-            self.from_height = previous.hud.watching.map_or(0, |w| w.eye);
-        }
+        let synchronous = matches!(self.pose_clock, PoseClock::Input(_));
+        let offsets = (self.arena.map.has_movers()
+            && (previous.hud.watching.is_none() || synchronous))
+            .then(|| self.offsets());
         let frame = self.link.send_input(&self.arena.map, cmd)?;
         self.view = frame.view;
+        if synchronous {
+            self.update_poses(&previous, offsets, None);
+        } else if let Some(old) = offsets {
+            self.from_offsets = old;
+        }
         self.last_step = frame.result;
         #[cfg(feature = "audio")]
         if self.sound.is_some() {
@@ -703,12 +743,13 @@ impl Game {
     /// The client changes wall-clock spacing only. Each physics step always
     /// advances by the rate's exact integer number of nanoseconds.
     pub fn advance(&mut self, delta: Duration, paused: bool) -> Result<u32> {
+        self.acquire_wait = Duration::ZERO;
         let paused = paused && self.can_pause();
         self.motion.pause(&self.view, paused);
         if paused || self.link.committing() {
             return Ok(0);
         }
-        self.poll()?;
+        self.poll(delta)?;
         if self.changing_to().is_some() {
             return Ok(0);
         }
@@ -718,7 +759,7 @@ impl Game {
         }
         self.elapsed += delta.min(max);
         self.correction *= (-delta.as_secs_f32() * 24.).exp();
-        let mut n = 0;
+        let mut n = 0u32;
         while self.elapsed >= self.interval {
             self.elapsed -= self.interval;
             self.tick()?;
@@ -727,6 +768,7 @@ impl Game {
                 break;
             }
         }
+        self.catch_up += u64::from(n.saturating_sub(1));
         Ok(n)
     }
 }

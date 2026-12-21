@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const EXTENSION: Duration = Duration::from_secs(300);
+pub const EXTENSION: Duration = Duration::from_secs(600);
 pub(super) struct Maps;
 
 /// Only the catalog and a one-announcement outbox are visible to a vote.
@@ -153,9 +153,8 @@ pub enum BallotDecision {
         map: usize,
         rtv: Option<HashSet<PlayerId>>,
     },
-    Extend,
-    ResetLease {
-        election_id: u32,
+    Extend {
+        election_id: Option<u32>,
     },
 }
 
@@ -171,7 +170,6 @@ pub enum BallotAccess {
 #[derive(Clone, Debug)]
 enum VoteStage {
     Extend {
-        reset: ArrayString<7>,
         candidates: arrayvec::ArrayVec<usize, 5>,
     },
     Map {
@@ -321,7 +319,6 @@ impl Ballot {
         &mut self,
         s: &mut Catalog<'_>,
         available: &[usize],
-        reset_seconds: u16,
         remaining_secs: u64,
     ) -> bool {
         if self.control != Control::Vote
@@ -338,14 +335,10 @@ impl Ballot {
         }
         self.election_id = self.election_id.wrapping_add(1);
         let mut labels = [ArrayString::<48>::new(); 5];
-        // A validated u16 horizon fits exactly in mmmm:ss, including
-        // configurations which do not span a whole number of minutes.
-        let mut reset = ArrayString::new();
-        let _ = write!(reset, "{}:{:02}", reset_seconds / 60, reset_seconds % 60);
-        let _ = write!(labels[0], "Yes · Reset to {reset}");
+        let _ = write!(labels[0], "Yes · Extend +10:00");
         let _ = write!(labels[1], "No · Vote next map");
         self.auto_vote = Some(AutoVote {
-            stage: VoteStage::Extend { reset, candidates },
+            stage: VoteStage::Extend { candidates },
             deadline: self.now + STAGE,
             tallies: [0; 5],
             choices: HashMap::new(),
@@ -365,7 +358,7 @@ impl Ballot {
             crate::Topic::Events,
             Tone::Vote,
             None,
-            format_args!("{rem} • Extend {map} (reset to {reset})?  !1 Yes  ·  !2 No  (or Tab)"),
+            format_args!("{rem} • Extend {map} +10:00?  !1 Yes  ·  !2 No  (or Tab)"),
         );
         true
     }
@@ -384,12 +377,12 @@ impl Ballot {
             return;
         };
         match active.stage {
-            VoteStage::Extend { reset, candidates } => {
+            VoteStage::Extend { candidates } => {
                 let yes = active.tallies[0];
                 let no = active.tallies[1];
                 if yes > no {
-                    self.result = Some(BallotDecision::ResetLease {
-                        election_id: self.election_id,
+                    self.result = Some(BallotDecision::Extend {
+                        election_id: Some(self.election_id),
                     });
                     for v in &mut self.voters {
                         v.ready = false;
@@ -400,7 +393,7 @@ impl Ballot {
                         crate::Topic::Events,
                         Tone::Vote,
                         None,
-                        format_args!("{map} extended ({yes}–{no}) • reset to {reset}"),
+                        format_args!("{map} extended ({yes}–{no}) • +10:00"),
                     );
                 } else if candidates.len() >= 2 {
                     let mut labels = [ArrayString::<48>::new(); 5];
@@ -480,7 +473,7 @@ impl Ballot {
         }
     }
     fn extend(&mut self) {
-        self.result = Some(BallotDecision::Extend);
+        self.result = Some(BallotDecision::Extend { election_id: None });
         self.cooldown = Some(self.now + EXTENSION);
         self.auto_vote = None;
         for v in &mut self.voters {
@@ -703,7 +696,7 @@ impl Ballot {
                 let needed = (self.voters.len() * 3).div_ceil(5);
                 if votes >= needed {
                     self.extend();
-                    write!(note, "Channel extended by 5 min  •  {votes}/{needed}")?;
+                    write!(note, "Channel extended by 10 min  •  {votes}/{needed}")?;
                 } else {
                     write!(note, "{} voted to extend  •  {votes}/{needed}", r.name)?;
                 }
