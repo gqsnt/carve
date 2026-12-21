@@ -252,6 +252,7 @@ impl Session {
 
 pub(super) fn readout(r: &Runner) -> Readout {
     let h = r.hud_facts();
+    let target = h.comparison.and_then(|_| r.race_split());
     Readout {
         phase: h.phase,
         track: h.track,
@@ -274,6 +275,11 @@ pub(super) fn readout(r: &Runner) -> Readout {
         wr_ns: h.wr_ns,
         pr_ns: h.pr_ns,
         comparison: h.comparison,
+        target_delta_ms: target.map(|d| d.millis),
+        // Target uses whole units, unlike the two historical delta lanes.
+        target_speed_delta: target
+            .and_then(|d| d.speed)
+            .map(|v| ((i64::from(v) + i64::from(v.signum()) * 50) / 100) as i32),
         hidden: h.hidden,
         noclip_ignore_triggers: h.noclip_ignore_triggers,
 

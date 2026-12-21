@@ -2563,6 +2563,49 @@ fn linear_progress_counts_alternate_volumes_once_and_compares_previous_splits() 
 }
 
 #[test]
+fn one_race_ghost_supplies_target_splits_without_guessing_between_several() -> Result<()> {
+    let m = map()?;
+    let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
+    let mut r = h.join(&m, "Runner", false)?;
+    let mut other = h.join(&m, "Target", false)?;
+    for _ in 0..250 {
+        h.step(
+            &m,
+            &mut other,
+            UserCmd {
+                forward: 180.,
+                ..Default::default()
+            },
+        )?;
+    }
+    step(&mut h, &m, &mut r, 175)?;
+    assert_eq!(other.phase(), Phase::Finished);
+    assert_eq!(r.phase(), Phase::Finished);
+    h.command(&m, &mut r, "!r")?;
+    h.command(&m, &mut r, "!ghost wr")?;
+    h.command(&m, &mut r, "!ghost #2")?;
+    assert_eq!(r.race_split(), None);
+    for _ in 0..150 {
+        step(&mut h, &m, &mut r, 1)?;
+        if r.hud_facts().comparison.is_some() {
+            break;
+        }
+    }
+    let split = r.race_split().context("missing target")?;
+    assert!(
+        split.millis < 0 && split.speed.is_some_and(|v| v > 0),
+        "{split:?}"
+    );
+    h.command(&m, &mut r, "!ghost #1")?;
+    assert_eq!(r.race_split(), None);
+    h.command(&m, &mut r, "!ghost #1")?;
+    assert_eq!(r.race_split(), Some(split));
+    h.command(&m, &mut r, "!ghost off")?;
+    assert_eq!(r.race_split(), None);
+    Ok(())
+}
+
+#[test]
 fn authoritative_stage_splits_ranked_and_guest_finishes() -> Result<()> {
     use carve_plugins::TimerEdge::*;
     use carve_sim::game::Gate;

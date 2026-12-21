@@ -42,6 +42,8 @@ Use `!maps` for the current channel’s pool or **Hubs → Maps** for the whole 
 
 Open `!ghost` for six comparison slots. Both `!ghost` and `!spec` accept `wr` or `1`, `pr`, a rank like `#5`, or `next` for the nearest faster replay within three places. Groups `g1` through `g6` select the last run in the top 1%, 5%, 15%, 30%, 50% or 100% of the board. Comparison ghosts fade from full coverage at 300 units to invisible at 150. Toggle the same comparison again to remove it, or use `!ghost off` to clear comparisons.
 
+At a split, Normal shows up to two comparisons and Full shows up to three. A faster time is negative and a speed gain is positive. One extra racing ghost beyond WR and PR becomes Target. If several could be Target, the HUD leaves it out. Clean hides all split readings.
+
 After a finish, use `!ghost save s1` within 30 seconds. The three personal slots `s1`–`s3` last for this map and session. Try `!spec s1`, `!ghost s1` or `!ghost clear s1`. Clear an occupied slot before saving another run.
 
 Use `!spec` to watch WR, leave a replay or resume it where you left off. An explicit replay target starts at the beginning. Space pauses or resumes. Left and Right step one tick, Home and End seek, and Page Up and Page Down step through recorded stages. Pause or hold Tab to drag the timeline, change speed or choose **Practice**. Use **Exit** or `!spec off` to return to your parked body.

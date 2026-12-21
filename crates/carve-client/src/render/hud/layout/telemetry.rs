@@ -5,25 +5,25 @@ use carve_sim::{Mode, Weapon};
 mod readings;
 pub(in crate::render::hud) use readings::Readings;
 
-fn split_targets(s: &carve_net::Readout) -> [Option<(&'static str, i32)>; 2] {
-    let mut targets = [None; 2];
-    let Some(c) = s.comparison.filter(|c| c.gate != Gate::Finish) else {
-        return targets;
+use readings::split_targets;
+
+fn split_time(ms: i32) -> ArrayString<256> {
+    let mut number = delta(ms, true);
+    if ms.unsigned_abs() < 60_000 {
+        let _ = number.try_push('s');
+    }
+    number
+}
+
+fn split_speed(speed: i64) -> ArrayString<256> {
+    let sign = if speed < 0 {
+        "−"
+    } else if speed > 0 {
+        "+"
+    } else {
+        ""
     };
-    let pr = c.personal.map(|v| v.millis);
-    let wr = c.world.map(|v| v.millis);
-    for (name, ms) in [("Target", s.target_delta_ms), ("WR", wr), ("PR", pr)] {
-        if let Some(n) = ms
-            && !targets.iter().flatten().any(|&(_, v)| v == n)
-            && let Some(cell) = targets.iter_mut().find(|c| c.is_none())
-        {
-            *cell = Some((name, n));
-        }
-    }
-    if targets[1].is_some() && s.target_delta_ms.is_none() {
-        targets.swap(0, 1);
-    }
-    targets
+    label!("· {sign}{} u/s", speed.unsigned_abs())
 }
 
 pub(super) fn watch_heading(g: &Game) -> ArrayString<256> {
@@ -254,7 +254,7 @@ impl Canvas<'_> {
     pub(in crate::render::hud) fn split(&mut self, r: &Readings, ui: &Interface) {
         let s = r.hud;
         let preview = r.preview.is_some();
-        if !r.watch && !matches!(s.phase, Phase::Running | Phase::Practice) {
+        if ui.cinema() || (!r.watch && !matches!(s.phase, Phase::Running | Phase::Practice)) {
             return;
         }
         let opacity = if preview {
@@ -265,14 +265,17 @@ impl Canvas<'_> {
         let keep = !r.watch && (ui.mode_hud.compact_progress || preview);
         let jumps = !r.watch && r.mode == Mode::Bhop && ui.mode_hud.show_jumps;
         let progress = !r.watch && (keep || opacity > 0.) && (s.stages > 1 || s.checkpoints > 0);
-        let targets = if preview {
-            [Some(("PR", -374)), Some(("WR", 146))]
-        } else if opacity > 0. {
+        let mut targets = if opacity > 0. {
             split_targets(&s)
         } else {
-            [None; 2]
+            Default::default()
         };
-        let count = targets.iter().flatten().count();
+        // Keep Normal's two transient comparisons. Full can also show
+        // a distinct PR while racing a separate Target and WR.
+        if ui.hud_view != crate::interface::HudView::Full {
+            targets.truncate(2);
+        }
+        let count = targets.len();
         if !progress && !jumps && count == 0 {
             return;
         }
@@ -290,17 +293,35 @@ impl Canvas<'_> {
         // At small scales adjacent halo cells can paint over one another's
         // ink. Allow two extra device pixels of tracking on the split row.
         let tracking = if self.a.scale < 1. { 2. } else { 1. };
-        let cell = self.width(face, "−00.000")
-            + self.width(
-                tag,
-                if targets[0].is_some_and(|(t, _)| t == "Target") {
-                    "Target"
-                } else {
-                    "WR"
-                },
-            )
-            + 16.
-            + tracking * 7. / self.a.scale;
+        // Reserve stable digit columns and expand for unusually long
+        // times, speeds or tags. Include the tracking applied below.
+        let span = |f, text: &str| {
+            let gaps = text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+                .saturating_sub(1);
+            self.width(f, text) + tracking * gaps as f32 / self.a.scale
+        };
+        let mut time_w = span(face, "−00.000s");
+        let mut role_w = span(tag, "WR");
+        let mut speed_w: f32 = 0.;
+        let numbers = targets
+            .iter()
+            .map(|d| {
+                let time = split_time(d.ms);
+                let speed = d.speed().map(split_speed);
+                let time_span = span(face, &time);
+                time_w = time_w.max(time_span);
+                role_w = role_w.max(span(tag, d.role));
+                let speed_span = speed.as_deref().map_or(0., |v| span(tag, v));
+                if speed.is_some() {
+                    speed_w = speed_w.max(span(tag, "· −0000 u/s").max(speed_span) + 6.);
+                }
+                (time, time_span, speed, speed_span)
+            })
+            .collect::<arrayvec::ArrayVec<_, 3>>();
+        let cell = role_w + time_w + speed_w + 24.;
         let prefix = if progress {
             self.width(
                 Small,
@@ -320,6 +341,7 @@ impl Canvas<'_> {
         };
         let width = prefix + jump_w + count as f32 * cell;
         let mut x = (self.size[0] - width) * 0.5;
+        let first = self.data.len();
         self.field = Some([x, y - 11., width, 22.]);
         if progress {
             let text = if s.stages > 1 {
@@ -340,22 +362,30 @@ impl Canvas<'_> {
             x += jump_w;
             self.right(Small, &label!("J{}", s.jumps), x - 6., y, SUB);
         }
-        for (role, ms) in targets.into_iter().flatten() {
-            let number = delta(ms, false);
+        for (d, (number, time_span, speed, speed_span)) in targets.iter().zip(&numbers) {
             x += cell;
-            let right = x - 5.;
-            let label_edge = right
-                - self.width(face, &number)
-                - 7.
-                - tracking * number.chars().count().saturating_sub(1) as f32 / self.a.scale;
+            let right = x - 8.;
+            let time_edge = right - speed_w;
+            let label_edge = time_edge - time_span - 7.;
+            let world = d.role == "WR";
             for (f, word, edge, tone) in [
                 (
                     tag,
-                    role,
+                    d.role,
                     label_edge,
-                    if role == "WR" { theme::GOLD } else { SUB },
+                    if world { theme::GOLD } else { SUB },
                 ),
-                (face, number.as_str(), right, delta_color(ms, role == "WR")),
+                (face, number.as_str(), time_edge, delta_color(d.ms, world)),
+                (
+                    tag,
+                    speed.as_deref().unwrap_or(""),
+                    time_edge + 6. + speed_span,
+                    match d.speed() {
+                        Some(v) if v > 0 => MINT,
+                        Some(v) if v < 0 => RED,
+                        _ => SUB,
+                    },
+                ),
             ] {
                 let start = self.data.len();
                 self.right(f, word, edge, y, theme::fade(tone, opacity));
@@ -363,6 +393,12 @@ impl Canvas<'_> {
                     q.rect[0] -= i as f32 * tracking;
                 }
             }
+        }
+        if width > self.size[0] - 16. {
+            let available = (self.size[0] - 16.).max(1.);
+            let scale = available / width;
+            self.shrink_panel(first, [self.size[0] * 0.5, y], scale);
+            self.field = Some([8., y - 11. * scale, available, 22. * scale]);
         }
     }
 
@@ -507,5 +543,9 @@ mod tests {
             assert_eq!(delta(v, false).as_str(), want);
         }
         assert_eq!(&*delta(-374, true), "−0.374");
+        assert_eq!(&*split_time(-84), "−0.084s");
+        assert_eq!(&*split_speed(-126), "· −126 u/s");
+        assert_eq!(&*split_speed(0), "· 0 u/s");
+        assert_eq!(&*split_speed(42), "· +42 u/s");
     }
 }

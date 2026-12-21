@@ -563,3 +563,78 @@ fn all_seven_zone_labels_fit_with_padding() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn split_speed_columns_clear_each_other_on_small_atlases_and_disappear_in_clean() -> Result<()> {
+    let mut g = level(Mode::Surf)?;
+    let mut data = Vec::with_capacity(LIMIT);
+    let mut dropped = 0;
+    for scale in [0.35, 0.55, 0.7, 0.99, 1., 1.5, 2.25] {
+        let a = Atlas::new(scale, false)?;
+        for watch in [false, true] {
+            let mut ui = scene(&mut g, watch)?;
+            let s = &mut g.motion.cadence.hud;
+            s.stages = 1;
+            s.checkpoints = 0;
+            s.target_delta_ms = Some(-84);
+            s.target_speed_delta = Some(-126);
+            let comparison = s.comparison.as_mut().unwrap();
+            comparison.personal = Some(Delta {
+                millis: -84,
+                speed: Some(-33800),
+            });
+            comparison.world = Some(Delta {
+                millis: 10524,
+                speed: Some(1567810),
+            });
+            for width in [630., 960., 1920.] {
+                let mut c = Canvas {
+                    a: &a,
+                    size: [width, 540.],
+                    halo: true,
+                    field: None,
+                    data: &mut data,
+                    dropped: &mut dropped,
+                };
+                for (view, count) in [
+                    (HudView::Full, 3),
+                    (HudView::Normal, 2),
+                    (HudView::Clean, 0),
+                ] {
+                    ui.set_view(view);
+                    let r = telemetry::Readings::new(&g, &ui);
+                    c.data.clear();
+                    assert_eq!(
+                        allocation_counter::measure(|| c.split(&r, &ui)).count_total,
+                        0
+                    );
+                    let mut offset = 0;
+                    let mut prev = 0.;
+                    for text in [
+                        "Target−0.084s·−126u/s",
+                        "WR+10.524s·+15678u/s",
+                        "PR−0.084s·−338u/s",
+                    ]
+                    .into_iter()
+                    .take(count)
+                    {
+                        let end = offset + text.chars().count();
+                        let group = &c.data[offset..end];
+                        let left = group.iter().map(origin).fold(f32::MAX, f32::min);
+                        let right = group.iter().map(edge).fold(0., f32::max);
+                        assert!(
+                            left > prev && right < width * scale,
+                            "{text} scale={scale} prev={prev} left={left} right={right} width={width}"
+                        );
+                        prev = right;
+                        offset = end;
+                    }
+                    assert_eq!(offset, c.data.len());
+                }
+            }
+        }
+        assert!(a.missing.get().is_none());
+    }
+    assert_eq!(dropped, 0);
+    Ok(())
+}

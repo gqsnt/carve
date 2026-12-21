@@ -286,6 +286,77 @@ fn deltas_match_the_displayed_times_in_both_directions() {
     assert_eq!(delta(u64::MAX, 0, 0, None).millis, i32::MAX);
 }
 
+fn split_delta(split: &Split, other: &Split) -> Delta {
+    delta(
+        split.elapsed_ns,
+        split.speed.unwrap_or_default(),
+        other.elapsed_ns,
+        split.speed.and(other.speed),
+    )
+}
+
+#[test]
+fn legacy_splits_without_a_speed_have_only_time() {
+    let a = Split {
+        kind: ZoneKind::Stage,
+        number: 2,
+        tick: 40,
+        elapsed_ns: 600_000_000,
+        speed: None,
+    };
+    let b = Split {
+        elapsed_ns: 684_000_000,
+        speed: Some(12600),
+        ..a
+    };
+    assert_eq!(
+        split_delta(&a, &b),
+        Delta {
+            millis: -84,
+            speed: None
+        }
+    );
+    assert_eq!(
+        split_delta(&b, &a),
+        Delta {
+            millis: 84,
+            speed: None
+        }
+    );
+    assert_eq!(
+        split_delta(&b, &b),
+        Delta {
+            millis: 0,
+            speed: Some(0)
+        }
+    );
+}
+
+impl Runner {
+    /// Only one extra race ghost can be labelled Target unambiguously.
+    /// The matching split is at the same ordinal on this exact board.
+    pub fn race_split(&self) -> Option<Delta> {
+        let (board, count, split) = if let Some(view) = self.watched_replay() {
+            let line = view.progress();
+            (view.record.run.board, line.len(), &line.last()?.1)
+        } else {
+            let line = &self.core.timer.main.splits;
+            (self.board(), line.len(), line.last()?)
+        };
+        let mut targets = (0..COMPARISONS)
+            .filter_map(|i| self.comparison(i))
+            .filter(|g| {
+                g.record.run.board == board
+                    && !matches!(g.target, ReplayTarget::Wr | ReplayTarget::Pr)
+            });
+        let other = &targets.next()?.timeline.get(count - 1)?.1;
+        if targets.next().is_some() || split.kind != other.kind || split.number != other.number {
+            return None;
+        }
+        Some(split_delta(split, other))
+    }
+}
+
 pub(super) fn compare(split: Split, lines: &Lines) -> Comparison {
     let speed = split.speed.unwrap_or_default();
     let against = |record: &Option<Arc<[Split]>>| {
@@ -293,12 +364,7 @@ pub(super) fn compare(split: Split, lines: &Lines) -> Comparison {
             .as_ref()?
             .iter()
             .find(|other| other.kind == split.kind && other.number == split.number)?;
-        Some(delta(
-            split.elapsed_ns,
-            speed,
-            other.elapsed_ns,
-            other.speed,
-        ))
+        Some(split_delta(&split, other))
     };
     Comparison {
         gate: if split.kind == ZoneKind::Stage {
