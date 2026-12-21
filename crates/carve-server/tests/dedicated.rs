@@ -1288,11 +1288,9 @@ fn rotate(blackout: bool) -> Result<()> {
     assert!(h.request("unknown_map").is_err());
     assert_eq!(h.population(), 2);
     let epoch = r.view().world_epoch;
-    let (_, carve_server::runtime::Lifecycle::Active { lease }, _, _) =
-        h.worlds().next().context("head")?
-    else {
-        bail!("inactive head")
-    };
+    let (id, state, _, _) = h.worlds().next().context("head")?;
+    anyhow::ensure!(state.active(), "inactive head");
+    let lease = h.lease(id.generation).context("head lease")?;
     let mut t = lease - Duration::from_millis(1800);
     wait_until("preload", || {
         h.step(t)?;

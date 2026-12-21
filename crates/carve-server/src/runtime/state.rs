@@ -145,9 +145,7 @@ impl WorldId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Lifecycle {
     Preparing,
-    Active {
-        lease: Instant,
-    },
+    Active,
     Overtime {
         since: Instant,
     },
@@ -161,7 +159,7 @@ pub enum Lifecycle {
 }
 impl Lifecycle {
     pub fn active(self) -> bool {
-        matches!(self, Self::Active { .. })
+        matches!(self, Self::Active)
     }
     pub fn is_overtime(self) -> bool {
         matches!(self, Self::Overtime { .. })
@@ -196,29 +194,25 @@ impl Lifecycle {
     }
     pub fn directory(self) -> DirectoryState {
         match self {
-            Self::Active { .. } => DirectoryState::Active,
+            Self::Active => DirectoryState::Active,
             Self::Overtime { .. } => DirectoryState::Overtime,
             Self::Draining { .. } => DirectoryState::Draining,
             Self::Preparing => DirectoryState::Preparing,
             Self::Despawned => DirectoryState::Dormant,
         }
     }
-    pub fn promote(&mut self, now: Instant, config: &Config) -> Result<()> {
+    pub fn promote(&mut self) -> Result<()> {
         ensure!(
             !matches!(self, Self::Despawned),
             "cannot promote expired world"
         );
-        *self = Self::Active {
-            lease: now + seconds(config.rotation_seconds),
-        };
+        *self = Self::Active;
         Ok(())
     }
     // Only detached worlds and idle lazy heads age here. A loader or a
     // pending transfer can hold an empty reservation past the grace window.
     pub(super) fn advance(&mut self, now: Instant, occupied: bool, protected: bool) -> Result<()> {
-        if matches!(*self, Self::Active { lease } if now >= lease)
-            || (occupied && self.is_draining())
-        {
+        if occupied && self.is_draining() {
             self.enter_overtime(now)?;
         }
         match *self {
@@ -285,8 +279,8 @@ mod tests {
     #[test]
     fn promotion_preserves_grinders_and_resume_grace() -> Result<()> {
         let t = Instant::now();
-        let mut phase = Lifecycle::Active { lease: t };
-        phase.advance(t, true, false)?;
+        let mut phase = Lifecycle::Active;
+        phase.enter_overtime(t)?;
         assert!(matches!(phase, Lifecycle::Overtime { .. }));
         phase.advance(t + seconds(9000), true, false)?;
         assert!(matches!(phase, Lifecycle::Overtime { .. }));
@@ -295,14 +289,14 @@ mod tests {
         assert!(matches!(phase, Lifecycle::Draining { .. }));
         phase.advance(t + seconds(119), true, false)?;
         assert!(matches!(phase, Lifecycle::Overtime { .. }));
-        phase.promote(t, &Config::default())?;
+        phase.promote()?;
         assert!(phase.active());
         let mut empty = Lifecycle::draining(t);
         empty.advance(t + GRACE, false, true)?;
         assert_ne!(empty, Lifecycle::Despawned);
         empty.advance(t + GRACE, false, false)?;
         assert_eq!(empty, Lifecycle::Despawned);
-        assert!(empty.promote(t, &Config::default()).is_err());
+        assert!(empty.promote().is_err());
         Ok(())
     }
 
@@ -315,9 +309,7 @@ mod tests {
             assert_eq!(state, invalid);
             assert_eq!(state.detached_since(), None);
         }
-        let mut state = Lifecycle::Active {
-            lease: start + seconds(600),
-        };
+        let mut state = Lifecycle::Active;
         state.enter_overtime(start)?;
         state.enter_overtime(start + seconds(10))?;
         for second in [20, 130, 240] {
@@ -334,7 +326,7 @@ mod tests {
         state.advance(last + GRACE - Duration::from_nanos(1), false, false)?;
         assert!(state.is_draining());
         let mut promoted = state;
-        promoted.promote(last + GRACE, &Config::default())?;
+        promoted.promote()?;
         assert_eq!(promoted.detached_since(), None);
         state.advance(last + GRACE, false, false)?;
         assert_eq!(state, Lifecycle::Despawned);

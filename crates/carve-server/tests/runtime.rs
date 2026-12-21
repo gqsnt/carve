@@ -132,13 +132,7 @@ fn complete(h: &mut RuntimeHarness, r: &mut Remote, now: impl Fn() -> Instant) -
 fn cancelled_enter_rolls_back_on_original_route() -> Result<()> {
     let f = Fixture::new()?;
     let mut h = f.hub()?;
-    add(
-        &mut h,
-        1,
-        Lifecycle::Active {
-            lease: Instant::now() + seconds(60),
-        },
-    )?;
+    add(&mut h, 1, Lifecycle::Active)?;
     let mut r = connect(&mut h, 0, "guest", None)?;
     let token = r.audio_session();
     h.navigate(
@@ -226,13 +220,7 @@ fn await_ready(h: &mut RuntimeHarness, id: u32, expected: bool) -> Result<()> {
 fn signed_transfer_cross_world_spectate_preserves_route_and_identity() -> Result<()> {
     let dir = Fixture::new()?;
     let mut hub = dir.hub()?;
-    add(
-        &mut hub,
-        1,
-        Lifecycle::Active {
-            lease: Instant::now() + seconds(60),
-        },
-    )?;
+    add(&mut hub, 1, Lifecycle::Active)?;
     let mut runner = connect(&mut hub, 1, "athlete", None)?;
     hub.detach(1, Instant::now())?;
     let target = runner.resume().unwrap().session_id().unwrap();
@@ -361,13 +349,7 @@ fn rotate_back_to_occupied_overtime_promotes_existing_world_and_only_one_elector
     let mut h = dir.hub()?;
     let now = Instant::now();
     let first = h.status(0).id;
-    let second = add(
-        &mut h,
-        1,
-        Lifecycle::Active {
-            lease: now + seconds(10),
-        },
-    )?;
+    let second = add(&mut h, 1, Lifecycle::Active)?;
     let _a = connect(&mut h, 0, "grinder", None)?;
     let _b = connect(&mut h, 1, "rally", None)?;
     h.promote(0, 1, now)?;
@@ -491,13 +473,7 @@ fn disconnect_mid_transfer_and_failed_prepare_leave_source_intact() -> Result<()
     let dir = Fixture::new()?;
     let mut h = dir.hub()?;
     let mut r = connect(&mut h, 0, "late", None)?;
-    add(
-        &mut h,
-        1,
-        Lifecycle::Active {
-            lease: Instant::now() + seconds(60),
-        },
-    )?;
+    add(&mut h, 1, Lifecycle::Active)?;
     let epoch = h.status(1).id.generation;
     r.navigate(Navigate::World(epoch))?;
     pump(&mut h, &mut r, 12, None)?;
@@ -529,13 +505,7 @@ fn afk_eviction_and_panic_quarantine_do_not_stop_another_world() -> Result<()> {
     let f = Fixture::new()?;
     let mut h = f.hub()?;
     let now = Instant::now();
-    add(
-        &mut h,
-        1,
-        Lifecycle::Active {
-            lease: now + seconds(500),
-        },
-    )?;
+    add(&mut h, 1, Lifecycle::Active)?;
     let mut active = connect(&mut h, 1, "active", None)?;
     let _idle = connect(&mut h, 0, "idle", None)?;
     h.last_active(0, 0, now - seconds(500))?;
@@ -695,13 +665,7 @@ fn committed_ban_mid_transfer_refuses_target_before_slot() -> Result<()> {
     let f = Fixture::new()?;
     let mut h = f.hub()?;
     let mut r = connect(&mut h, 0, "subject", None)?;
-    let g = add(
-        &mut h,
-        1,
-        Lifecycle::Active {
-            lease: Instant::now() + seconds(60),
-        },
-    )?;
+    let g = add(&mut h, 1, Lifecycle::Active)?;
     r.navigate(Navigate::World(g))?;
     pump(&mut h, &mut r, 10, None)?;
     let offer = r.transition().context("missing Prepare")?;
@@ -871,13 +835,7 @@ fn signed_chat_across_worlds_with_untrusted_subscriptions() -> Result<()> {
     use carve_net::chat::{DIRECT, WORLD, bit};
     let f = Fixture::new()?;
     let mut h = f.hub()?;
-    add(
-        &mut h,
-        1,
-        Lifecycle::Active {
-            lease: Instant::now() + seconds(60),
-        },
-    )?;
+    add(&mut h, 1, Lifecycle::Active)?;
     h.world_mut(1).lease_channel("training")?;
     let mut sender = connect(&mut h, 1, "Chris", None)?;
     let mut mate = connect(&mut h, 0, "Sam", None)?;
@@ -1078,13 +1036,7 @@ fn socket_limits_and_fair_scheduled_release() -> Result<()> {
         ensure!(b.qualified(), "INVALID effective socket buffers");
     }
     let now = Instant::now();
-    add(
-        &mut h,
-        1,
-        Lifecycle::Active {
-            lease: now + seconds(60),
-        },
-    )?;
+    add(&mut h, 1, Lifecycle::Active)?;
     for i in 0..h.snapshot().worlds {
         h.world_mut(i).join(&format!("actor{i}"), false)?;
     }
@@ -1332,13 +1284,7 @@ fn quarantined_or_panicking_destination_never_steals_the_source_route() -> Resul
     for already_quarantined in [false, true] {
         let f = Fixture::new()?;
         let mut h = f.hub()?;
-        add(
-            &mut h,
-            1,
-            Lifecycle::Active {
-                lease: Instant::now() + seconds(60),
-            },
-        )?;
+        add(&mut h, 1, Lifecycle::Active)?;
         let mut r = connect(&mut h, 0, "guest", None)?;
         let session = r.resume().context("session")?.session_id().context("id")?;
         h.navigate(

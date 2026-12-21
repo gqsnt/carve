@@ -69,7 +69,7 @@ impl ServerRuntime {
     }
     fn running_channel(&self, name: &str) -> Option<u16> {
         self.channels.iter().find_map(|ch| {
-            let w = &self.worlds[self.find(ch.head?)?];
+            let w = &self.worlds[self.find(ch.head()?)?];
             (ch.target.public() && w.state.active() && !w.evacuating && w.name() == name)
                 .then_some(ch.target.id)
         })
@@ -187,7 +187,9 @@ impl ServerRuntime {
         let pool = match request.ask {
             Ask::SpecRecord { .. } | Ask::ToggleGhostRecord { .. } => {
                 let (i, p) = pos.context("Join the map first")?;
-                self.worlds[i].game.server.record_action(p, request.ask)?;
+                self.worlds[i]
+                    .guarded(|w| w.game.server.record_action(p, request.ask))
+                    .context("world quarantined")??;
                 return Ok(None);
             }
             Ask::Catalog {

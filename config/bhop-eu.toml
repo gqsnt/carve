@@ -26,9 +26,9 @@ tail_reserve = 2
 # Private capacity is independent of public rotation.
 solo_reserve = 4
 landing = "beginner"
-rotation_seconds = 1800
+rotation_seconds = 900
 countdown_seconds = 15
-overtime_seconds = 300
+overtime_seconds = 360
 min_version = 20
 
 [hub.ruleset]
@@ -53,4 +53,4 @@ presence = "always_hot"
 pool = { named_cycle = ["bhop_lego2", "bhop_octagon"] }
 control = "vote"
 capacity = 500
-lease_offset = 900
+lease_offset = 450

@@ -1653,6 +1653,8 @@ fn channel_electorate_resets_and_extends_once() -> Result<()> {
     let mut h = with_features(&m, carve_sim::Mode::Surf, carve_plugins::Features::ALL)?;
     let mut a = h.join(&m, "Alex", false)?;
     let mut b = h.join(&m, "Jo", false)?;
+    let now = std::time::Instant::now();
+    h.advance_ballot(&m, now);
     h.command(&m, &mut a, "!extend")?;
     h.command(&m, &mut a, "sm_extend")?;
     assert!(h.take_extension().is_none());
@@ -1670,9 +1672,9 @@ fn channel_electorate_resets_and_extends_once() -> Result<()> {
     );
     assert!(h.take_extension().is_none());
     assert!(h.command(&m, &mut a, "!rtv").is_err());
-    for i in 0..h.physics().rate.ticks(300.) {
-        h.tick(&m, i);
-    }
+    h.advance_ballot(&m, now + std::time::Duration::from_secs(299));
+    assert!(h.command(&m, &mut a, "!rtv").is_err());
+    h.advance_ballot(&m, now + std::time::Duration::from_secs(300));
     h.command(&m, &mut a, "!rtv")?;
     Ok(())
 }

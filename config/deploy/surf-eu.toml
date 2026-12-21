@@ -29,9 +29,9 @@ tail_reserve = 3
 # Private capacity is independent of public rotation.
 solo_reserve = 4
 landing = "beginner"
-rotation_seconds = 1800
+rotation_seconds = 900
 countdown_seconds = 15
-overtime_seconds = 300
+overtime_seconds = 360
 min_version = 20
 
 [hub.ruleset]
@@ -58,7 +58,7 @@ presence = "always_hot"
 pool = { named_cycle = ["surf_ace", "surf_quirky"] }
 control = "vote"
 capacity = 500
-lease_offset = 600
+lease_offset = 300
 
 [[hub.channels]]
 id = 3
@@ -68,4 +68,4 @@ presence = "always_hot"
 pool = { named_cycle = ["surf_nuclear", "surf_4am"] }
 control = "vote"
 capacity = 500
-lease_offset = 1200
+lease_offset = 600

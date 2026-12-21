@@ -42,6 +42,10 @@ pub struct WorldStatus<'a> {
     pub probes: usize,
 }
 pub struct ChannelStatus {
+    pub lease: Option<Instant>,
+    pub candidate_builds: u64,
+    pub election: Option<u32>,
+    pub voters: Option<usize>,
     pub due: Option<Instant>,
     pub ready: Option<u32>,
     pub pending: usize,

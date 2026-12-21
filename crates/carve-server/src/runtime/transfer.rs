@@ -79,7 +79,7 @@ impl ServerRuntime {
             && self
                 .channels
                 .iter()
-                .any(|ch| ch.planned.as_ref().and_then(|p| p.ready) == Some(w.epoch()));
+                .any(|ch| ch.plan().and_then(|p| p.ready) == Some(w.epoch()));
         ensure!(
             i != j
                 && (self.can_enter(v, j, watch) || prewarm && self.authorize(v, w, Action::Play)),
@@ -99,7 +99,7 @@ impl ServerRuntime {
         )?;
         let target = w.epoch();
         let info = w.game.info();
-        let src = &mut self.worlds[i].game;
+        let src = &self.worlds[i].game;
         let peer = src
             .peers
             .get(p)
@@ -121,29 +121,34 @@ impl ServerRuntime {
             "transfer in progress"
         );
         let destination = Destination::allocate(&mut self.serial, target, auto);
-        src.transition(
-            p,
-            Some(WorldTransition {
-                destination,
-                phase: Phase::Prepare,
-                info,
-            }),
-        )?;
-        let peer = src.peers[p].as_mut().context("runner missing")?;
-        peer.link.travel = Some(Travel {
-            attempt: src
-                .server
-                .session(p)
-                .context("runner missing")?
-                .runner
-                .attempt(),
-            target,
-            automatic: auto,
-            watch,
-            started: now,
-            commit: None,
-        });
-        Ok(())
+        self.worlds[i]
+            .guarded(|w| -> Result<()> {
+                let src = &mut w.game;
+                src.transition(
+                    p,
+                    Some(WorldTransition {
+                        destination,
+                        phase: Phase::Prepare,
+                        info,
+                    }),
+                )?;
+                let peer = src.peers[p].as_mut().context("runner missing")?;
+                peer.link.travel = Some(Travel {
+                    attempt: src
+                        .server
+                        .session(p)
+                        .context("runner missing")?
+                        .runner
+                        .attempt(),
+                    target,
+                    automatic: auto,
+                    watch,
+                    started: now,
+                    commit: None,
+                });
+                Ok(())
+            })
+            .context("source quarantined")?
     }
     fn commit(&mut self, i: usize, p: usize, now: Instant) {
         let game = &self.worlds[i].game;
@@ -175,7 +180,7 @@ impl ServerRuntime {
                 && self
                     .channels
                     .iter()
-                    .any(|ch| ch.planned.as_ref().and_then(|p| p.ready) == Some(travel.target))
+                    .any(|ch| ch.plan().and_then(|p| p.ready) == Some(travel.target))
             {
                 return;
             }
@@ -195,26 +200,30 @@ impl ServerRuntime {
                     .check_admission(v.account, s.address)
                     .is_ok()
             {
-                let game = &mut self.worlds[i].game;
-                offer.phase = Phase::Commit;
-                if game.transition(p, Some(offer)).is_ok()
-                    && let Some(t) = game.peers[p]
-                        .as_mut()
-                        .and_then(|peer| peer.link.travel.as_mut())
-                {
-                    t.commit = Some(now);
-                }
+                self.worlds[i].guard(|w| {
+                    let game = &mut w.game;
+                    offer.phase = Phase::Commit;
+                    if game.transition(p, Some(offer)).is_ok()
+                        && let Some(t) = game.peers[p]
+                            .as_mut()
+                            .and_then(|peer| peer.link.travel.as_mut())
+                    {
+                        t.commit = Some(now);
+                    }
+                });
                 return;
             }
         }
-        let game = &mut self.worlds[i].game;
-        if let Some(peer) = &mut game.peers[p] {
-            peer.link.travel = None;
-        }
-        let _ = game.transition(p, None);
-        if !cancel && let Some(s) = game.server.session_mut(p) {
-            s.notice(format_args!("runner unavailable"))
-        }
+        self.worlds[i].guard(|w| {
+            let game = &mut w.game;
+            if let Some(peer) = &mut game.peers[p] {
+                peer.link.travel = None;
+            }
+            let _ = game.transition(p, None);
+            if !cancel && let Some(s) = game.server.session_mut(p) {
+                s.notice(format_args!("runner unavailable"))
+            }
+        });
     }
     pub(super) fn transfers(&mut self, now: Instant) {
         let mut leaves = ArrayVec::<_, { carve_net::MAX_RUNNERS }>::new();
@@ -265,7 +274,9 @@ impl ServerRuntime {
                     if let Some(nav) = peer.link.navigation.take()
                         && let Some(s) = w.game.server.session(p)
                     {
-                        self.commands
+                        w.game
+                            .server
+                            .upcalls
                             .push_back(Upcall::Travel(s.session, TravelTarget::Route(nav)));
                     }
                     if peer.link.enter.is_some() || peer.link.travel.is_some() {
@@ -279,20 +290,28 @@ impl ServerRuntime {
                 serial,
                 ask: carve_net::browse::Ask::Leave,
             };
-            self.guard_world(i, |hub| hub.browse_request(id, leave, now));
+            if !self.worlds[i].quarantined {
+                self.browse_request(id, leave, now);
+            }
         }
         for (i, p, request) in reads {
-            if let Some(s) = self.worlds[i].game.server.session(p) {
+            if !self.worlds[i].quarantined
+                && let Some(s) = self.worlds[i].game.server.session(p)
+            {
                 let id = s.session;
-                self.guard_world(i, |hub| hub.browse_request(id, request, now));
+                self.browse_request(id, request, now);
             }
         }
         for (i, p, enter) in pending {
-            self.guard_world(i, |hub| {
-                hub.commit(i, p, now);
-                if let Some(dest) = enter
-                    && let Err(e) = hub.enter(i, p, dest, now)
-                {
+            if self.worlds[i].quarantined {
+                continue;
+            }
+            self.commit(i, p, now);
+            if let Some(dest) = enter
+                && !self.worlds[i].quarantined
+                && let Err(e) = self.enter(i, p, dest, now)
+            {
+                self.worlds[i].guard(|w| {
                     if let Some(&reason) = e.downcast_ref::<carve_net::RejectReason>()
                         && matches!(
                             reason,
@@ -300,12 +319,12 @@ impl ServerRuntime {
                                 | carve_net::RejectReason::AuthRevoked
                         )
                     {
-                        hub.worlds[i].game.close_session(&hub.net, p, reason);
+                        w.game.close_session(&self.net, p, reason);
                     } else {
-                        hub.worlds[i].game.stay(&hub.net, p, dest, e);
+                        w.game.stay(&self.net, p, dest, e);
                     }
-                }
-            });
+                });
+            }
         }
     }
     pub(super) fn enter(
@@ -358,7 +377,8 @@ impl ServerRuntime {
         };
         ensure!(!dst.quarantined, "destination quarantined");
         let destination = dst;
-        let src = &mut src.game;
+        let source_realm = src;
+        let src = &mut source_realm.game;
         let source = src.peers[p].as_mut().context("peer")?;
         let prev = src.server.session_mut(p).context("runner")?;
         let session = prev.session;
@@ -374,8 +394,10 @@ impl ServerRuntime {
         // route and runner are still intact. Nothing below needs another slot.
         let slot = destination
             .guarded(|w| -> Result<_> {
+                #[cfg(feature = "test-support")]
+                assert!(!w.panic_on_join, "transfer fixture");
                 let server = &mut w.game.server;
-                let slot = server.join_as(prev.runner.id, provider, &prev.runner.name, false)?;
+                let slot = server.join_as(account, provider, &prev.runner.name, false)?;
                 if let Some(watch) = travel.watch
                     && let Err(e) = server.start_watch(slot, watch)
                     && let Some(s) = server.session_mut(slot)
@@ -413,7 +435,7 @@ impl ServerRuntime {
         dst.peers[slot] = Some(Box::new(moved));
         dst.routes.insert(route, slot);
         self.routes.insert(route, j);
-        src.server.leave(p);
+        source_realm.guard(|w| w.game.server.leave(p));
         dst.traffic.transfers += 1;
         if destination
             .guarded(|w| w.game.snapshot(&self.net, slot, true, now))

@@ -162,9 +162,7 @@ impl ServerRuntime {
         }
         // The same certified-world loader and proof policy serve both
         // private and public maps. A private room never rotates by lease.
-        let active = Lifecycle::Active {
-            lease: now + seconds(self.config().rotation_seconds),
-        };
+        let active = Lifecycle::Active;
         let result = result
             .and_then(|s| self.attach(s, load, active, now))
             .and_then(|epoch| self.navigate(id, Navigate::World(epoch), now));

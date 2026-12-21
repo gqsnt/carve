@@ -8,6 +8,7 @@ const MAX_BUCKETS: usize = 512;
 
 // A token costs one interval of saved time. Integer durations preserve
 // fractional credit, including when several packets arrive in one poll.
+#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq))]
 struct Bucket {
     at: Instant,
     credit: Duration,
@@ -28,6 +29,7 @@ impl Bucket {
     }
 }
 
+#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq))]
 pub(super) struct Exchanges {
     global: Bucket,
     offers: Bucket,
@@ -209,8 +211,7 @@ impl ServerRuntime {
         }
         let i = destination.or_else(|| self.gravity())?;
         let w = &mut self.worlds[i];
-        let mut accepted = None;
-        w.guard(|w| accepted = w.game.invite(&self.net, addr, verified, now));
+        let accepted = w.guarded(|w| w.game.invite(&self.net, addr, verified, now))?;
         if let Some(p) = w.game.pending.offered(addr, now) {
             self.routes.insert((addr, p.token), i);
         }
@@ -251,12 +252,10 @@ impl ServerRuntime {
         };
         let w = self.worlds.get_mut(i)?;
         if let Some(slot) = w.game.peer(addr, token) {
-            let mut accepted = None;
-            w.guard(|w| {
+            return w.guarded(|w| {
                 w.game.traffic.received += 1;
-                accepted = w.game.handle(&self.net, slot, bytes, now);
-            });
-            return accepted;
+                w.game.handle(&self.net, slot, bytes, now)
+            })?;
         }
         let pending = w.game.pending.lookup(addr, token)?;
         w.game.pending.offered(addr, now)?;

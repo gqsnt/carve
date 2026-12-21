@@ -54,7 +54,12 @@ impl ServerRuntime {
         } else {
             ensure!(self.fits(&reservation), "world budget busy");
         }
+        let ticket = match purpose {
+            Purpose::Rotate(i) => self.channels[i].ticket(),
+            _ => None,
+        };
         Ok(Load {
+            ticket,
             target,
             purpose,
             name,
@@ -63,6 +68,7 @@ impl ServerRuntime {
         })
     }
     pub(super) fn queue_load(&mut self, load: Load) {
+        self.occupancy = self.occupancy.wrapping_add(1);
         let priority = load.priority();
         let index = self
             .loader
@@ -113,6 +119,7 @@ impl ServerRuntime {
         Ok(())
     }
     fn finish_load(&mut self, load: Load, result: Result<Server>, now: Instant) -> Result<()> {
+        self.occupancy = self.occupancy.wrapping_add(1);
         let purpose = load.purpose;
         match purpose {
             Purpose::Solo(request) => return self.finish_room(request, load, result, now),
@@ -120,10 +127,11 @@ impl ServerRuntime {
                 let name = load.name.clone();
                 let rotation = matches!(purpose, Purpose::Rotate(_));
                 if rotation
-                    && self.channels[i]
-                        .planned
-                        .as_ref()
-                        .is_none_or(|p| p.map != name)
+                    && (load.ticket.is_none()
+                        || load.ticket != self.channels[i].ticket()
+                        || self.channels[i]
+                            .plan()
+                            .is_none_or(|p| p.map != name || p.ready.is_some()))
                 {
                     if let Ok(server) = result {
                         self.discard(server, load.reservation)?;

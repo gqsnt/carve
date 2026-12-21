@@ -67,7 +67,10 @@ impl ServerRuntime {
             ..Default::default()
         };
         for ch in &self.channels {
-            let w = ch.head.and_then(|e| self.find(e)).map(|i| &self.worlds[i]);
+            let w = ch
+                .head()
+                .and_then(|e| self.find(e))
+                .map(|i| &self.worlds[i]);
             let Some(mut row) = describe(&ch.target, w, true, grants) else {
                 continue;
             };
@@ -77,7 +80,7 @@ impl ServerRuntime {
                 }
                 row.map = Text::from(&ch.target.maps()[ch.cursor]).ok();
             }
-            if ch.planned.is_some() {
+            if ch.plan().is_some() {
                 row.flags |= flags::ROTATING;
             }
             summary.worlds.push(row);

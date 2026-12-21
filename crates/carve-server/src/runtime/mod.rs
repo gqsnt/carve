@@ -45,6 +45,8 @@ pub(crate) use lobby::Visitor;
 mod telemetry;
 use telemetry::{Exporter, Utilization};
 mod loader;
+mod rotation;
+use rotation::ChannelRotation;
 mod schedule;
 mod solo;
 mod spec;
@@ -70,6 +72,8 @@ struct Realm {
     timings: carve_net::latency::Histogram,
     idle: bool,
     quarantined: bool,
+    #[cfg(feature = "test-support")]
+    panic_on_join: bool,
 }
 impl Realm {
     fn epoch(&self) -> u32 {
@@ -105,47 +109,34 @@ impl Realm {
         &mut self,
         now: Instant,
         overtime_seconds: u32,
-        planned_due: Option<Instant>,
+        channel: Option<&ChannelRotation>,
     ) {
         use carve_net::{MapTimer, MapTimerKind};
-        self.game.server.map_timer = if matches!(self.reservation.slot, Slot::Solo(_)) {
-            MapTimer::default()
-        } else if let Lifecycle::Active { lease } = self.state {
-            if self.target.control != Control::Vote || self.target.maps().len() <= 1 {
-                MapTimer::default()
-            } else if let Some(due) = planned_due {
-                let secs = due
-                    .saturating_duration_since(now)
-                    .as_secs()
-                    .min(u16::MAX as u64) as u16;
-                MapTimer {
-                    kind: MapTimerKind::Vote,
-                    seconds: secs,
-                }
-            } else {
-                let secs = lease
-                    .saturating_duration_since(now)
-                    .as_secs()
-                    .min(u16::MAX as u64) as u16;
-                let kind = if self.game.server.host.ballot().auto_vote_active() {
-                    MapTimerKind::Vote
-                } else {
-                    MapTimerKind::Active
-                };
-                MapTimer {
-                    kind,
-                    seconds: secs,
-                }
-            }
-        } else if let Some(since) = self.state.detached_since() {
-            let deadline = since + seconds(overtime_seconds);
-            let secs = deadline
+        let timer = |kind, deadline: Instant| MapTimer {
+            kind,
+            seconds: deadline
                 .saturating_duration_since(now)
                 .as_secs()
-                .min(u16::MAX as u64) as u16;
-            MapTimer {
-                kind: MapTimerKind::Overtime,
-                seconds: secs,
+                .min(u64::from(u16::MAX)) as u16,
+        };
+        self.game.server.map_timer = if matches!(self.reservation.slot, Slot::Solo(_)) {
+            MapTimer::default()
+        } else if let Some(since) = self.state.detached_since() {
+            timer(MapTimerKind::Overtime, since + seconds(overtime_seconds))
+        } else if self.state.active()
+            && self.target.control == Control::Vote
+            && self.target.maps().len() > 1
+            && let Some(ch) = channel
+            && let Some(lease) = ch.lease()
+        {
+            // Legacy Word 27 uses Vote for both countdown and voting. The
+            // ballot itself, never the timer kind, determines card visibility.
+            if let Some(plan) = ch.plan() {
+                timer(MapTimerKind::Vote, plan.due)
+            } else if self.game.server.host.ballot().auto_vote_active() {
+                timer(MapTimerKind::Vote, lease)
+            } else {
+                timer(MapTimerKind::Active, lease)
             }
         } else {
             MapTimer::default()
@@ -206,6 +197,7 @@ enum Purpose {
 struct Load {
     target: Target,
     purpose: Purpose,
+    ticket: Option<u64>,
     name: String,
     reservation: WorldReservation,
     warm: Option<Arc<Arena>>,
@@ -227,27 +219,6 @@ struct Retiring {
     reservation: WorldReservation,
     task: JoinHandle<()>,
 }
-struct RotationPlan {
-    cursor: usize,
-    map: String,
-    due: Instant,
-    ack: Option<i64>,
-    ready: Option<u32>,
-    rtv_voters: Option<HashSet<carve_db::AccountId>>,
-}
-struct Channel {
-    target: Target,
-    head: Option<u32>,
-    cursor: usize,
-    waiters: Option<Vec<(SessionId, (u32, u64))>>,
-    retry: Instant,
-    planned: Option<RotationPlan>,
-    pending: VecDeque<ledger::Command>,
-    activation: Option<(i64, bool)>,
-    acknowledge: Option<(i64, bool)>,
-    finished_seq: i64,
-}
-
 #[derive(Default)]
 struct WorldLoader {
     #[cfg(feature = "test-support")]
@@ -264,12 +235,13 @@ pub struct ServerRuntime {
     buffers: Buffers,
     poll_start: usize,
     control: Option<HubControl>,
-    channels: Vec<Channel>,
+    channels: Vec<ChannelRotation>,
     landing: usize,
     worlds: Vec<Realm>,
     next_generation: u32,
     serial: u32,
     loader: WorldLoader,
+    occupancy: u64,
     browser: browsing::Worker,
     lobby: Lobby,
     blocked_request: Option<(usize, String)>,
@@ -397,18 +369,7 @@ impl ServerRuntime {
                 landing = channels.len();
             }
             let cursor = target.index(&rotation.first).unwrap_or_default();
-            channels.push(Channel {
-                target,
-                head: None,
-                cursor,
-                waiters: None,
-                retry: now,
-                planned: None,
-                pending: VecDeque::new(),
-                activation: None,
-                acknowledge: None,
-                finished_seq: 0,
-            });
+            channels.push(ChannelRotation::new(target, cursor, now));
         }
         // The newest durable command wins for each channel, including
         // legacy commands addressed to the unnamed landing channel.
@@ -449,6 +410,7 @@ impl ServerRuntime {
             next_generation: auth::session_base()?.0.max(1),
             serial: 0,
             loader: WorldLoader::default(),
+            occupancy: 0,
             blocked_request: None,
             routes: HashMap::with_capacity(capacity * 2),
             grants: HashMap::with_capacity(capacity),
@@ -483,19 +445,9 @@ impl ServerRuntime {
                 } else {
                     h.rotation.load_world(&load.name, &load.target, None)?
                 };
-                let epoch = h.attach(
-                    server,
-                    load,
-                    Lifecycle::Active {
-                        lease: now
-                            + seconds(
-                                h.config().rotation_seconds + h.channels[i].target.lease_offset,
-                            ),
-                    },
-                    now,
-                )?;
-                h.channels[i].cursor = cursor;
-                h.channels[i].head = Some(epoch);
+                let epoch = h.attach(server, load, Lifecycle::Active, now)?;
+                let duration = h.config().rotation_seconds + h.channels[i].target.lease_offset;
+                h.channels[i].activate(epoch, cursor, now, duration);
             }
         }
         Ok(h)
@@ -576,6 +528,7 @@ impl ServerRuntime {
             game.info.map,
             state.directory()
         );
+        self.occupancy = self.occupancy.wrapping_add(1);
         self.worlds.push(Realm {
             id,
             target: load.target,
@@ -594,6 +547,8 @@ impl ServerRuntime {
             timings: Default::default(),
             idle: true,
             quarantined: false,
+            #[cfg(feature = "test-support")]
+            panic_on_join: false,
         });
         self.dirty = true;
         Ok(epoch)
@@ -612,6 +567,13 @@ impl ServerRuntime {
         Some(info)
     }
 
+    /// A lease is a property of the channel's current head only.
+    pub fn lease(&self, epoch: u32) -> Option<Instant> {
+        self.channels
+            .iter()
+            .find(|c| c.head() == Some(epoch))?
+            .lease()
+    }
     pub fn worlds(&self) -> impl Iterator<Item = (WorldId, Lifecycle, &str, usize)> {
         self.worlds
             .iter()
@@ -623,7 +585,7 @@ impl ServerRuntime {
             .position(|w| w.epoch() == generation && !w.quarantined)
     }
     fn head(&self, ch: usize) -> Option<usize> {
-        self.find(self.channels.get(ch)?.head?)
+        self.find(self.channels.get(ch)?.head()?)
     }
     fn public_population(&self) -> usize {
         self.worlds
@@ -639,7 +601,7 @@ impl ServerRuntime {
         }
         self.channels
             .iter()
-            .filter_map(|ch| self.find(ch.head?))
+            .filter_map(|ch| self.find(ch.head()?))
             .filter(|&i| {
                 let w = &self.worlds[i];
                 w.state.active()
@@ -723,11 +685,13 @@ impl ServerRuntime {
                     .context("player unavailable")
             })
             .transpose()?;
-        let source = &mut self.worlds[i].game.server;
-        if let Some(msg) = source.authorize(p, intent, target, now)? {
+        if let Some(msg) = self.worlds[i]
+            .guarded(|w| w.game.server.authorize(p, intent, target, now))
+            .context("chat world quarantined")??
+        {
             for w in &mut self.worlds {
                 if w.population() > 0 {
-                    w.game.server.deliver(&msg)
+                    w.guard(|w| w.game.server.deliver(&msg));
                 }
             }
         }
@@ -764,86 +728,70 @@ impl ServerRuntime {
         } else {
             String::new()
         };
-        let mut result = Ok(());
-        self.guard_world(world, |hub| {
-            result = hub.worlds[world].game.server.apply_online(
-                actor,
-                id,
-                cmd,
-                args,
-                context,
-                hub.control.as_ref(),
-            );
-            hub.worlds[world].game.disconnect_removed(&hub.net);
-        });
-        ensure!(
-            !self.worlds[world].quarantined,
-            "moderation world quarantined"
-        );
-        result?;
+        self.worlds[world]
+            .guarded(|w| {
+                let result = w.game.server.apply_online(
+                    actor,
+                    id,
+                    cmd,
+                    args,
+                    context,
+                    self.control.as_ref(),
+                );
+                w.game.disconnect_removed(&self.net);
+                result
+            })
+            .context("moderation world quarantined")??;
         self.note(from, format_args!("{cmd} submitted for {who}"));
         Ok(())
     }
-    fn guard_world(&mut self, i: usize, action: impl FnOnce(&mut Self)) {
-        if !self.worlds[i].quarantined && catch_unwind(AssertUnwindSafe(|| action(self))).is_err() {
-            let w = &mut self.worlds[i];
-            w.quarantined = true;
-            eprintln!("Hub quarantined {} generation {}", w.name(), w.epoch());
-        }
-    }
     fn drain_commands(&mut self, now: Instant) {
         for w in &mut self.worlds {
-            w.guard(|w| self.commands.append(&mut w.game.server.upcalls));
+            if !w.quarantined {
+                self.commands.append(&mut w.game.server.upcalls);
+            }
         }
         while let Some(action) = self.commands.pop_front() {
             let source = match &action {
                 Upcall::Travel(id, _) | Upcall::Chat(id, _) | Upcall::Moderate(id, ..) => *id,
-                _ => continue,
             };
             let Some((i, _)) = self.locate(source) else {
                 continue;
             };
-            self.guard_world(i, |hub| {
-                let (from, result) = match action {
-                    Upcall::Travel(from, TravelTarget::Route(nav)) => {
-                        (from, hub.navigate(from, nav, now))
-                    }
-                    Upcall::Travel(from, TravelTarget::WatchName(name)) => {
-                        (from, hub.watch_name(from, &name, now))
-                    }
-                    Upcall::Travel(from, TravelTarget::Follow) => {
-                        if matches!(hub.worlds[i].reservation.slot, Slot::Solo(_)) {
-                            hub.note(from, format_args!("No channel to follow in a solo room"));
-                            (from, Ok(()))
-                        } else {
-                            let channel = hub.worlds[i].target.id;
-                            let on_head = hub
-                                .channels
-                                .iter()
-                                .find(|c| c.target.id == channel)
-                                .and_then(|c| c.head)
-                                == Some(hub.worlds[i].epoch());
-                            let res = if on_head {
-                                hub.note(from, format_args!("Already on the current channel map"));
-                                Ok(())
-                            } else {
-                                hub.request_channel(from, channel, now)
-                            };
-                            (from, res)
-                        }
-                    }
-                    Upcall::Moderate(from, op, text) => (from, hub.moderate(from, op, &text)),
-                    Upcall::Chat(from, intent) => (from, hub.send_chat(from, intent, now)),
-                    // Rotation requests are consumed synchronously by the scheduler.
-                    Upcall::Rotate { .. }
-                    | Upcall::Extend(_)
-                    | Upcall::ResetLease
-                    | Upcall::ScheduleNext => return,
-                };
-                if let Err(e) = result {
-                    hub.note(from, format_args!("{e}"))
+            let (from, result) = match action {
+                Upcall::Travel(from, TravelTarget::Route(nav)) => {
+                    (from, self.navigate(from, nav, now))
                 }
-            });
+                Upcall::Travel(from, TravelTarget::WatchName(name)) => {
+                    (from, self.watch_name(from, &name, now))
+                }
+                Upcall::Travel(from, TravelTarget::Follow) => {
+                    if matches!(self.worlds[i].reservation.slot, Slot::Solo(_)) {
+                        self.note(from, format_args!("No channel to follow in a solo room"));
+                        (from, Ok(()))
+                    } else {
+                        let channel = self.worlds[i].target.id;
+                        let on_head = self
+                            .channels
+                            .iter()
+                            .find(|c| c.target.id == channel)
+                            .and_then(|c| c.head())
+                            == Some(self.worlds[i].epoch());
+                        let res = if on_head {
+                            self.note(from, format_args!("Already on the current channel map"));
+                            Ok(())
+                        } else {
+                            self.request_channel(from, channel, now)
+                        };
+                        (from, res)
+                    }
+                }
+                Upcall::Moderate(from, op, text) => (from, self.moderate(from, op, &text)),
+                Upcall::Chat(from, intent) => (from, self.send_chat(from, intent, now)),
+            };
+            if let Err(e) = result {
+                self.note(from, format_args!("{e}"))
+            }
         }
     }
     pub fn timings(&self) -> impl Iterator<Item = (u32, &carve_net::latency::Histogram)> {
@@ -934,20 +882,8 @@ impl ServerRuntime {
                 _ => cap,
             };
             self.drain_until(available, Instant::now() + slice)?;
-            // Include polling and all earlier siblings, even when the caller
-            // advances an explicit test clock.
-            let overtime = self.config().overtime_seconds;
             for w in &mut self.worlds {
-                let epoch = w.epoch();
-                let planned_due = self
-                    .channels
-                    .iter()
-                    .find(|ch| ch.head == Some(epoch))
-                    .and_then(|ch| ch.planned.as_ref().map(|p| p.due));
-                w.guard(|world| {
-                    world.sync_map_timer(now, overtime, planned_due);
-                    world.advance(&self.net, now, started);
-                });
+                w.guard(|world| world.advance(&self.net, now, started));
             }
         }
         self.finish_step(now)
@@ -962,7 +898,9 @@ impl ServerRuntime {
         );
         let index = self.head(self.landing).context("no live world")?;
         let w = &mut self.worlds[index];
-        let stats = w.game.tick(&self.net, now);
+        let stats = w
+            .guarded(|w| w.game.tick(&self.net, now))
+            .context("world quarantined")?;
         w.next = now + w.game.info.physics.rate.interval();
         w.idle = false;
         w.id.course = w.game.server.host.courses().layout_digest();

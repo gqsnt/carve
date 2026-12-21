@@ -15,8 +15,8 @@ use std::{
 };
 
 fn active(h: &ServerRuntime, name: &str) -> Option<Instant> {
-    h.worlds().find_map(|(_, state, map, _)| match state {
-        Lifecycle::Active { lease } if name == map => Some(lease),
+    h.worlds().find_map(|(id, state, map, _)| match state {
+        Lifecycle::Active if name == map => h.lease(id.generation),
         _ => None,
     })
 }
@@ -78,14 +78,15 @@ fn demo(mode: &str, n: usize, port: u16, real: bool, ranked: bool) -> Result<()>
         (
             c.hub.min_version,
             c.hub.rotation_seconds,
-            c.hub.overtime_seconds
+            c.hub.overtime_seconds,
+            c.hub.countdown_seconds
         ),
-        (20, 1800, 300)
+        (20, 900, 360, 15)
     );
     c.hub.validate()?;
     assert_eq!(c.hub.channels.len(), n);
     let mut pools = Vec::new();
-    let spacing = 1800 / n as u32;
+    let spacing = 900 / n as u32;
     for (i, s) in c.hub.channels.iter().enumerate() {
         assert_eq!(s.id, (i + 1) as u16);
         assert_eq!(s.slug, ["beginner", "intermediate", "expert"][i]);
@@ -129,7 +130,7 @@ fn demo(mode: &str, n: usize, port: u16, real: bool, ranked: bool) -> Result<()>
     );
     assert_eq!(h.worlds().count(), n);
     let lease = active(&h, &pools[0][0]).context("landing")?;
-    assert!(lease >= start + Duration::from_secs(1800));
+    assert!(lease >= start + Duration::from_secs(900));
     for (i, pool) in pools.iter().enumerate() {
         assert_eq!(
             active(&h, &pool[0]),

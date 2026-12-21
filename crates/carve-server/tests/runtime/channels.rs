@@ -1576,14 +1576,7 @@ fn shutdown_skips_quarantined_world_and_drains_healthy_sibling() -> Result<()> {
     let mut hub = RuntimeHarness::bind(c.prepare(None, None)?)?;
     let sibling = hub.load(0, "bhop_eazy_v2")?;
     let now = Instant::now();
-    hub.mount(
-        0,
-        sibling,
-        Lifecycle::Active {
-            lease: now + seconds(60),
-        },
-        now,
-    )?;
+    hub.mount(0, sibling, Lifecycle::Active, now)?;
     let mut healthy = connect_with(
         &mut hub,
         1,
@@ -1741,9 +1734,8 @@ fn pre_end_extend_vote_resets_lease_or_triggers_map_vote() -> Result<()> {
     let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
     let player = connect(&mut h, 0, "voter", None)?;
     let p_id = sid(&player)?;
-    let Lifecycle::Active { lease } = h.status(0).state else {
-        anyhow::bail!("expected active head");
-    };
+    assert!(h.status(0).state.active());
+    let lease = h.channel(0).lease.context("missing channel lease")?;
     let at_3min = lease - seconds(179);
     h.schedule(at_3min)?;
     assert_eq!(h.world(0).map_timer.kind, carve_net::MapTimerKind::Vote);
@@ -1758,9 +1750,8 @@ fn pre_end_extend_vote_resets_lease_or_triggers_map_vote() -> Result<()> {
     // Vote Yes (!1): resets map lease back to full 900s!
     h.world_mut(0).command(slot, "!1")?;
     h.schedule(at_3min + seconds(1))?;
-    let Lifecycle::Active { lease: extended } = h.status(0).state else {
-        anyhow::bail!("expected extended active head");
-    };
+    assert!(h.status(0).state.active());
+    let extended = h.channel(0).lease.context("missing channel lease")?;
     assert!(extended >= at_3min + seconds(890));
     assert!(h.world(0).vote_prompt(account).is_none());
     assert_eq!(h.world(0).map_timer.kind, carve_net::MapTimerKind::Active);
@@ -1944,4 +1935,121 @@ fn pg_fleet() -> Result<(Fixture, ServerConfig, carve_db::StorageService)> {
     }
     primary.observe_drained(|| Ok(()))?;
     Ok((f, c, primary))
+}
+
+#[test]
+fn transfer_admission_panic_leaves_sibling_channels_and_exchange_budgets_intact() -> Result<()> {
+    let (_f, mut c) = fleet()?;
+    c.hub.channels[1].presence = Presence::AlwaysHot;
+    let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+    let mut user = connect(&mut h, 0, "source", None)?;
+    let mut sibling = connect(&mut h, 0, "sibling", None)?;
+    let id = sid(&user)?;
+    h.navigate(id, Navigate::Channel(2), Instant::now())?;
+    pump(&mut h, &mut user, 6, None)?;
+    let destination = user.transition().context("missing prepare")?.destination;
+    user.prepared(world::Prepared {
+        destination,
+        ready: true,
+    })?;
+    pump(&mut h, &mut user, 6, None)?;
+    assert_eq!(
+        user.transition().context("missing commit")?.phase,
+        Phase::Commit
+    );
+    h.assert_isolated_join_panic(id, destination)?;
+    let before = sibling.stats().snapshots;
+    pump(&mut h, &mut sibling, 6, None)?;
+    assert!(sibling.stats().snapshots > before);
+    assert_eq!(h.locate(id).map(|p| p.0), h.head(0));
+    assert_eq!(h.traffic().transfers, 0);
+    Ok(())
+}
+
+#[test]
+fn automatic_stages_expire_without_a_simulation_tick_and_ineligible_heads_do_no_rebuilds()
+-> Result<()> {
+    for active in [true, false] {
+        let (_f, mut c) = fleet()?;
+        c.hub.channels.truncate(1);
+        c.hub.channels[0].pool = if active {
+            Pool::NamedCycle(vec![
+                "bhop_2easy".into(),
+                "bhop_eazy_v2".into(),
+                "bhop_lego2".into(),
+            ])
+        } else {
+            Pool::Fixed("bhop_2easy".into())
+        };
+        let mut h = RuntimeHarness::bind(c.prepare(None, None)?)?;
+        let p = h.world_mut(0).join("test", false)?;
+        let viewer = h.world(0).session(p).context("viewer")?.runner.id;
+        let t = h.channel(0).lease.context("lease")? - seconds(180);
+        h.schedule(t)?;
+        let count = allocation_counter::measure(|| {
+            for _ in 0..100 {
+                h.rotate(0, t).unwrap();
+            }
+        });
+        assert_eq!(count.count_total, 0);
+        assert_eq!(h.channel(0).candidate_builds, 1);
+        assert_eq!(h.world(0).vote_prompt(viewer).is_some(), active);
+        if active {
+            h.schedule(t + seconds(29))?;
+            assert!(h.world(0).vote_prompt(viewer).context("extend")?.extend);
+            h.schedule(t + seconds(30))?;
+            assert!(!h.world(0).vote_prompt(viewer).context("map")?.extend);
+            h.schedule(t + seconds(60))?;
+            assert!(h.world(0).vote_prompt(viewer).is_none());
+            h.world_mut(0).command(p, "!nextmap")?;
+            assert!(
+                h.world(0)
+                    .session(p)
+                    .unwrap()
+                    .runner
+                    .notice
+                    .text
+                    .contains("bhop_eazy_v2")
+            );
+        }
+        assert_eq!(h.status(0).traffic.ticks, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn rtv_winner_and_consent_survive_tail_delay_and_failed_preload() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut h = f.hub()?;
+    let now = Instant::now();
+    add(&mut h, 2, Lifecycle::Active)?;
+    let stayer = h.world_mut(1).join("stayer", false)?;
+    h.detach(1, now)?;
+    let p = h.world_mut(0).join("voter", false)?;
+    h.world_mut(0).command(p, "!nominate epsilon")?;
+    h.world_mut(0).command(p, "!rtv")?;
+    h.schedule(now)?;
+    let selected = h.channel(0);
+    let due = selected.due.context("delay")?;
+    assert_eq!(due, now + seconds(300));
+    assert!(selected.election.is_some());
+    assert_eq!(selected.voters, Some(1));
+    h.world_mut(1).leave(stayer);
+    let path = f.0.join(format!("{}.cvmap-sim", MAPS[3]));
+    let original = fs::read(&path)?;
+    fs::write(&path, b"broken fixture")?;
+    let t = now + GRACE;
+    wait(&mut h, t, |h| h.snapshot().loading)?;
+    wait(&mut h, t, |h| !h.snapshot().loading)?;
+    assert_eq!(h.snapshot().worlds, 1);
+    assert_eq!(h.channel(0).voters, Some(1));
+    assert_eq!(h.channel(0).election, selected.election);
+    assert_eq!(h.channel(0).due, Some(due));
+    assert!(h.world_mut(0).command(p, "!extend").is_err());
+    fs::write(&path, original)?;
+    wait(&mut h, t + seconds(10), |h| h.channel(0).ready.is_some())?;
+    h.schedule(due)?;
+    assert_eq!(h.world(h.head(0).context("head")?).arena.name, MAPS[3]);
+    assert!(h.channel(0).due.is_none());
+    Ok(())
 }

@@ -9,7 +9,7 @@ impl ServerRuntime {
         i: usize,
         successor: Option<u32>,
         now: Instant,
-        rtv_voters: Option<HashSet<carve_db::AccountId>>,
+        rtv_voters: Option<Arc<HashSet<carve_db::AccountId>>>,
     ) -> Result<()> {
         let w = &mut self.worlds[i];
         w.state.enter_overtime(now)?;
@@ -55,7 +55,7 @@ impl ServerRuntime {
     fn protected(&self, epoch: u32) -> bool {
         self.channels
             .iter()
-            .any(|ch| ch.planned.as_ref().and_then(|p| p.ready) == Some(epoch))
+            .any(|ch| ch.plan().and_then(|p| p.ready) == Some(epoch))
     }
     pub(super) fn reclaim(&mut self, slot: Slot, now: Instant) -> Result<bool> {
         let cold = self.worlds.iter().position(|w| {
@@ -74,6 +74,7 @@ impl ServerRuntime {
         Ok(cold.is_some())
     }
     pub(super) fn despawn(&mut self, i: usize, now: Instant) -> Result<()> {
+        self.occupancy = self.occupancy.wrapping_add(1);
         let mut dead = self.worlds.swap_remove(i);
         let epoch = dead.epoch();
         let moved = self.worlds.len();
@@ -87,8 +88,11 @@ impl ServerRuntime {
             true
         });
         self.grants.retain(|_, g| g.epoch != epoch);
-        if let Some(ch) = self.channels.iter().position(|ch| ch.head == Some(epoch)) {
-            self.channels[ch].head = None;
+        if let Some(ch) = self.channels.iter().position(|ch| ch.head() == Some(epoch)) {
+            self.channels[ch].remove_head();
+            if self.channels[ch].plan().is_none_or(|p| p.ack.is_none()) {
+                self.cancel_rotation(ch);
+            }
             // A surviving compatible former head can take over immediately.
             // Never promote an unrelated public, private or staff world.
             if dead.quarantined
@@ -123,36 +127,49 @@ impl ServerRuntime {
         let away = seconds(self.config().afk_seconds);
         let wall = auth::now();
         for w in &mut self.worlds {
-            w.guard(|w| {
+            let Some(changes) = w.guarded(|w| {
+                let mut changes = ArrayVec::<_, { carve_net::MAX_RUNNERS }>::new();
                 w.game.pending.expire(now);
                 if w.population() == 0 {
-                    // Inactive destinations never simulate. Keep policy snapshots
-                    // current even when the last player left the landing channel.
                     if let Err(e) = w.game.server.drain_idle() {
                         eprintln!("idle storage  {e}");
                     }
-                    return;
+                    return changes;
                 }
                 for (p, peer) in w.game.peers.iter().enumerate() {
                     let Some(peer) = peer else { continue };
                     let Some(s) = w.game.server.session(p) else {
                         continue;
                     };
-                    if let Some(g) = self.grants.get_mut(&s.session) {
-                        g.expires = Grant::deadline(peer.link.last, g.claim, now, wall);
-                        g.watch = s.target().map(|t| t.session);
-                    }
                     if now.saturating_duration_since(peer.last_active) > away
                         && now.saturating_duration_since(peer.link.last) < EXPIRY
                         && (s.runner.watching() || !s.protected_run())
                     {
-                        self.grants.remove(&s.session);
+                        changes.push((s.session, None));
                         w.game.server.leave(p);
-                        self.dirty = true;
+                    } else {
+                        changes.push((
+                            s.session,
+                            Some((peer.link.last, s.target().map(|t| t.session))),
+                        ));
                     }
                 }
                 w.game.disconnect_removed(&self.net);
-            });
+                changes
+            }) else {
+                continue;
+            };
+            for (id, renewal) in changes {
+                if let Some((last, watch)) = renewal {
+                    if let Some(g) = self.grants.get_mut(&id) {
+                        g.expires = Grant::deadline(last, g.claim, now, wall);
+                        g.watch = watch;
+                    }
+                } else {
+                    self.grants.remove(&id);
+                    self.dirty = true;
+                }
+            }
         }
         self.routes.retain(|&(addr, token), j| {
             self.worlds.get(*j).is_some_and(|w| {
@@ -166,7 +183,7 @@ impl ServerRuntime {
         self.channels
             .iter()
             .find(|ch| ch.target.id == w.target.id)
-            .and_then(|ch| self.find(ch.head?))
+            .and_then(|ch| self.find(ch.head()?))
             .or_else(|| w.successor.and_then(|e| self.find(e)))
             .filter(|&j| self.worlds[j].state.active() && i != j)
             .or_else(|| self.head(self.landing))
@@ -280,18 +297,14 @@ impl ServerRuntime {
                 continue;
             }
             let old = self.worlds[i].state;
-            let mut result = Ok(());
-            self.guard_world(i, |hub| {
-                result = hub.advance_lifecycle(i, now, &incoming, population, ceiling)
-            });
-            result?;
+            self.advance_lifecycle(i, now, &incoming, population, ceiling)?;
             let w = &self.worlds[i];
             if w.quarantined || w.state == Lifecycle::Despawned {
                 self.despawn(i, now)?;
                 continue;
             }
             if w.population() != 0 && (maintain || old != w.state || w.idle_cursor.is_some()) {
-                self.guard_world(i, |hub| hub.move_idle(i, now));
+                self.move_idle(i, now);
             }
             i += 1;
         }
@@ -317,10 +330,11 @@ impl ServerRuntime {
             && w.overrun_streak >= self.config().overrun_limit
         {
             self.worlds[i].evacuating = true;
-            self.worlds[i]
-                .game
-                .server
-                .broadcast(format_args!("World over budget • returning to landing"));
+            self.worlds[i].guard(|w| {
+                w.game
+                    .server
+                    .broadcast(format_args!("World over budget • returning to landing"))
+            });
             self.detach(i, None, now)?;
         }
         let w = &mut self.worlds[i];
@@ -338,58 +352,73 @@ impl ServerRuntime {
                 && !self
                     .channels
                     .iter()
-                    .any(|c| c.target.id == id && c.planned.is_some())
+                    .any(|c| c.target.id == id && c.plan().is_some())
             {
                 if w.state.active() {
-                    w.guard(|w| {
-                        w.game.server.ballot();
-                    });
+                    w.guard(|w| w.game.server.host.ballot().reset_state());
+                    if let Some(ch) = self.channels.iter_mut().find(|c| c.head() == Some(epoch)) {
+                        ch.idle();
+                    }
                     w.state = Lifecycle::draining(now);
                 }
                 w.state.advance(now, false, false)?;
-            } else if old.is_draining() {
-                w.state.promote(now, &self.rotation.config.hub)?;
+            } else if old.is_draining()
+                && let Some(ch) = self.channels.iter().position(|c| c.head() == Some(epoch))
+            {
+                self.promote(ch, i, now)?;
+                return Ok(());
             }
         } else {
-            if let Some(since) = w.state.detached_since() {
-                // Resume may toggle Draining and Overtime. It cannot
-                // restart the safety deadline. Starts stay open during the
-                // overtime grace window until evacuation begins.
-                let elapsed = now.saturating_duration_since(since);
-                if w.evacuating {
-                    w.game.server.host.close_starts(true);
-                }
-                if elapsed >= ceiling {
-                    if !w.evacuating {
-                        w.evacuating = true;
-                        w.initial_movers = None;
-                        w.idle_cursor = Some(0);
-                        w.game.server.host.close_starts(true);
-                        w.game
-                            .server
-                            .broadcast(format_args!("Overtime ended — moving to channel map"));
-                    }
-                    for s in w.game.server.slots.iter_mut().flatten() {
-                        if s.protected_run() {
-                            s.runner.retire_attempt();
-                        }
-                    }
-                    // A broken peer that keeps sending movement but never
-                    // completes a handoff gets a full additional grace
-                    // (longer than Prepare + Commit) to return to landing.
-                    if elapsed >= ceiling + GRACE {
-                        for p in 0..w.game.peers.len() {
-                            if let Some(s) = w.game.server.session(p) {
-                                self.grants.remove(&s.session);
-                                w.game.leave(p);
-                            }
-                        }
-                    }
+            if let Some(removed) = w.guarded(|w| w.advance_tail(now, ceiling, protected)) {
+                for session in removed? {
+                    self.grants.remove(&session);
                 }
             }
-            w.state.advance(now, w.population() != 0, protected)?;
         }
         self.dirty |= old != w.state;
         Ok(())
+    }
+}
+
+impl Realm {
+    fn advance_tail(
+        &mut self,
+        now: Instant,
+        ceiling: Duration,
+        protected: bool,
+    ) -> Result<ArrayVec<SessionId, { carve_net::MAX_RUNNERS }>> {
+        let mut removed = ArrayVec::new();
+        if let Some(since) = self.state.detached_since() {
+            let elapsed = now.saturating_duration_since(since);
+            if self.evacuating || elapsed >= ceiling {
+                self.game.server.host.close_starts(true);
+            }
+            if elapsed >= ceiling {
+                if !self.evacuating {
+                    self.evacuating = true;
+                    self.initial_movers = None;
+                    self.idle_cursor = Some(0);
+                    self.game
+                        .server
+                        .broadcast(format_args!("Overtime ended — moving to channel map"));
+                }
+                for s in self.game.server.slots.iter_mut().flatten() {
+                    if s.protected_run() {
+                        s.runner.retire_attempt();
+                    }
+                }
+                // A broken peer gets an additional full grace to complete Enter.
+                if elapsed >= ceiling + GRACE {
+                    for p in 0..self.game.peers.len() {
+                        if let Some(s) = self.game.server.session(p) {
+                            removed.push(s.session);
+                            self.game.leave(p);
+                        }
+                    }
+                }
+            }
+        }
+        self.state.advance(now, self.population() != 0, protected)?;
+        Ok(removed)
     }
 }

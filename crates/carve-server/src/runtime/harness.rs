@@ -106,8 +106,15 @@ impl RuntimeHarness {
     pub fn channel(&self, i: usize) -> ChannelStatus {
         let c = &self.0.channels[i];
         ChannelStatus {
-            due: c.planned.as_ref().map(|p| p.due),
-            ready: c.planned.as_ref().and_then(|p| p.ready),
+            lease: c.lease(),
+            candidate_builds: c.candidate_builds,
+            election: c.plan().and_then(|p| p.election),
+            voters: c
+                .plan()
+                .and_then(|p| p.rtv_voters.as_ref())
+                .map(|v| v.len()),
+            due: c.plan().map(|p| p.due),
+            ready: c.plan().and_then(|p| p.ready),
             pending: c.pending.len(),
             activation: c.activation,
             acknowledge: c.acknowledge,
@@ -191,17 +198,10 @@ impl RuntimeHarness {
         Ok(())
     }
     pub fn plan(&mut self, channel: usize, map: &str, due: Instant) {
-        self.0.channels[channel].planned = Some(RotationPlan {
-            cursor: 0,
-            map: map.into(),
-            due,
-            ack: None,
-            ready: None,
-            rtv_voters: None,
-        });
+        self.0.channels[channel].select(map.into(), due, None, None);
     }
     pub fn cancel_plan(&mut self, channel: usize) -> Option<u32> {
-        self.0.channels[channel].planned.take()?.ready
+        self.0.channels[channel].cancel()?.ready
     }
     pub fn prewarm(&mut self, channel: usize, epoch: u32, now: Instant) -> Result<()> {
         self.0.prewarm(channel, epoch, now)
@@ -249,6 +249,52 @@ impl RuntimeHarness {
     }
     pub fn released_tick(&mut self, i: usize, now: Instant, due: Instant) -> Duration {
         self.0.worlds[i].game.released_tick(&self.0.net, now, due)
+    }
+    /// Inject at the actual admission boundary after transfer validation.
+    pub fn assert_isolated_join_panic(
+        &mut self,
+        id: SessionId,
+        destination: Destination,
+    ) -> Result<()> {
+        let h = &mut self.0;
+        let (i, p) = h.locate(id).context("source missing")?;
+        let j = h
+            .find(destination.world_epoch)
+            .context("destination missing")?;
+        let routes = h.routes.clone();
+        let grants = h.grants.clone();
+        let exchanges = h.exchanges.clone();
+        let heads = h
+            .channels
+            .iter()
+            .map(|ch| (ch.head(), ch.lease(), ch.ticket()))
+            .collect::<Vec<_>>();
+        h.worlds[j].panic_on_join = true;
+        assert!(h.enter(i, p, destination, Instant::now()).is_err());
+        assert!(h.worlds[j].quarantined);
+        assert!(
+            h.worlds
+                .iter()
+                .enumerate()
+                .all(|(n, w)| (n == j) == w.quarantined)
+        );
+        assert_eq!(routes, h.routes);
+        assert!(exchanges == h.exchanges);
+        assert_eq!(grants.len(), h.grants.len());
+        for (session, grant) in grants {
+            let other = &h.grants[&session];
+            assert_eq!(
+                (grant.epoch, grant.expires, grant.watch, grant.account),
+                (other.epoch, other.expires, other.watch, other.account)
+            );
+        }
+        assert!(
+            heads.into_iter().eq(h
+                .channels
+                .iter()
+                .map(|ch| (ch.head(), ch.lease(), ch.ticket())))
+        );
+        Ok(())
     }
     pub fn inject_panic(&mut self, i: usize) {
         self.0.worlds[i].guard(|_| panic!("intentional per-world panic fixture"))
@@ -314,14 +360,7 @@ impl RuntimeHarness {
         Ok(tx)
     }
     pub fn plan_activation(&mut self, channel: usize, map: &str, due: Instant, seq: i64) {
-        self.0.channels[channel].planned = Some(RotationPlan {
-            cursor: 0,
-            map: map.into(),
-            due,
-            ack: Some(seq),
-            ready: None,
-            rtv_voters: None,
-        });
+        self.0.channels[channel].select(map.into(), due, Some(seq), None);
     }
     pub fn queued_maps(&self) -> impl Iterator<Item = &str> {
         self.0.loader.queue.iter().map(|l| l.name.as_str())

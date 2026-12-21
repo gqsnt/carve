@@ -928,7 +928,7 @@ impl Host {
         &mut self.ballot
     }
     pub fn vote_prompt(&self, viewer: PlayerId) -> Option<mapvote::VotePrompt> {
-        self.ballot.prompt(self.shared.cfg.rate, viewer)
+        self.ballot.prompt(viewer)
     }
     pub fn start_extend_vote(
         &mut self,
@@ -944,21 +944,33 @@ impl Host {
         self.ballot
             .start_extend_vote(&mut services, available, reset_mins, remaining_secs)
     }
-    pub fn delay_rotation(&mut self) {
-        self.ballot.extend(self.shared.cfg.rate);
+    /// The runtime supplies the same monotonic clock as the channel lease.
+    pub fn advance_ballot(&mut self, map: &Map, now: std::time::Instant) {
+        if self.shared.setup.features.mapvote {
+            let mut services = Services {
+                map,
+                shared: &mut self.shared,
+            };
+            self.ballot.advance(&mut services, now);
+        }
     }
     pub fn take_extension(&mut self) -> Option<std::time::Duration> {
-        let mapvote::Decision::Extend(duration) = self.ballot.pending()? else {
+        let mapvote::BallotDecision::Extend = self.ballot.pending()? else {
             return None;
         };
         self.ballot.take();
-        Some(duration)
+        Some(mapvote::EXTENSION)
     }
     pub fn requested_change(&self) -> Option<&str> {
-        let mapvote::Decision::Rotate { map: i, .. } = self.ballot.pending()? else {
+        let mapvote::BallotDecision::Select {
+            map: i,
+            rtv: Some(_),
+            ..
+        } = self.ballot.pending()?
+        else {
             return None;
         };
-        self.setup().rotation.get(i).map(String::as_str)
+        self.setup().rotation.get(*i).map(String::as_str)
     }
     pub fn take_change(&mut self) -> Option<String> {
         let map = self.requested_change()?.to_owned();
@@ -1186,7 +1198,6 @@ impl Host {
             map,
             shared: &mut self.shared,
         };
-        self.ballot.tick(&mut services);
         for plugin in &mut self.plugins {
             plugin.on_tick(&mut services, clock);
         }

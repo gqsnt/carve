@@ -1,8 +1,11 @@
 //! Votes contain catalog indices only. The server owns loading and switching.
 use super::*;
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
-pub(super) const EXTENSION: std::time::Duration = std::time::Duration::from_secs(300);
+pub const EXTENSION: Duration = Duration::from_secs(300);
 pub(super) struct Maps;
 
 fn page<'a>(args: &'a str, default: &'a str) -> (&'a str, usize) {
@@ -87,7 +90,7 @@ struct Voter {
     extend: bool,
 }
 
-const AUTO_VOTE_SECONDS: f32 = 30.;
+const STAGE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VoteOptionInfo {
@@ -113,12 +116,28 @@ impl Default for VoteOptionInfo {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Decision {
-    Rotate { map: usize, rtv: bool },
-    Extend(std::time::Duration),
-    ResetLease,
-    ScheduleNext(usize),
+/// Consumed once by the channel. The immutable pool belongs to this world
+/// generation, and the set records consent at the instant RTV passed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BallotDecision {
+    Select {
+        election_id: u32,
+        map: usize,
+        rtv: Option<HashSet<PlayerId>>,
+    },
+    Extend,
+    ResetLease {
+        election_id: u32,
+    },
+}
+
+/// Command permissions projected by the scheduler. No lifecycle transitions
+/// originate here. A selected map remains visible to !nextmap until lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BallotAccess {
+    Open,
+    Selected(usize),
+    Locked,
 }
 
 #[derive(Clone, Debug)]
@@ -135,7 +154,7 @@ enum VoteStage {
 #[derive(Clone, Debug)]
 struct AutoVote {
     stage: VoteStage,
-    ticks_left: u32,
+    deadline: Instant,
     tallies: [u16; 5],
     choices: HashMap<PlayerId, u8>,
     labels: [ArrayString<48>; 5],
@@ -146,13 +165,12 @@ struct AutoVote {
 pub struct Ballot {
     control: Control,
     voters: Vec<Voter>,
-    cooldown: u32,
-    result: Option<Decision>,
+    now: Instant,
+    cooldown: Option<Instant>,
+    result: Option<BallotDecision>,
     auto_vote: Option<AutoVote>,
-    auto_vote_fired: bool,
-    rotation_planned: bool,
-    scheduled_next: Option<usize>,
-    last_rtv_voters: Vec<PlayerId>,
+    election_id: u32,
+    access: BallotAccess,
 }
 impl Host {
     /// Resolve the vote in this world's immutable pool when publishing private
@@ -173,13 +191,12 @@ impl Ballot {
         Self {
             control,
             voters: Vec::new(),
-            cooldown: 0,
+            now: Instant::now(),
+            cooldown: None,
             result: None,
             auto_vote: None,
-            auto_vote_fired: false,
-            rotation_planned: false,
-            scheduled_next: None,
-            last_rtv_voters: Vec::new(),
+            election_id: 0,
+            access: BallotAccess::Open,
         }
     }
     pub fn control(&mut self, control: Control) {
@@ -188,50 +205,44 @@ impl Ballot {
             self.reset_state();
         }
     }
-    pub fn reset_cycle(&mut self) {
-        self.reset_state();
+    pub fn set_access(&mut self, access: BallotAccess) {
+        self.access = access;
+        if access == BallotAccess::Locked {
+            self.auto_vote = None;
+            self.result = None;
+        }
     }
-    /// Close active votes and reject new map-changing votes once a rotation plan is locked.
-    pub fn lock_for_rotation(&mut self) {
-        self.rotation_planned = true;
-        self.auto_vote = None;
-    }
-    fn reset_state(&mut self) {
+    pub fn reset_state(&mut self) {
         self.result = None;
-        self.cooldown = 0;
+        self.cooldown = None;
         self.auto_vote = None;
-        self.auto_vote_fired = false;
-        self.rotation_planned = false;
-        self.scheduled_next = None;
-        self.last_rtv_voters.clear();
+        self.access = BallotAccess::Open;
         for v in &mut self.voters {
             v.nomination = None;
             v.ready = false;
             v.extend = false;
         }
     }
-    pub fn take(&mut self) -> Option<Decision> {
+    pub fn take(&mut self) -> Option<BallotDecision> {
         self.result.take()
     }
-    pub fn pending(&self) -> Option<Decision> {
-        self.result
+    pub fn pending(&self) -> Option<&BallotDecision> {
+        self.result.as_ref()
     }
     pub fn auto_vote_active(&self) -> bool {
         self.auto_vote.is_some()
     }
-    pub fn auto_vote_done(&self) -> bool {
-        self.auto_vote_fired
+    pub fn election_id(&self) -> u32 {
+        self.election_id
     }
-    pub fn scheduled_next(&self) -> Option<usize> {
-        self.scheduled_next
-    }
-    pub fn take_rtv_voters(&mut self) -> Vec<PlayerId> {
-        std::mem::take(&mut self.last_rtv_voters)
-    }
-    pub(super) fn prompt(&self, rate: carve_sim::TickRate, viewer: PlayerId) -> Option<VotePrompt> {
+    pub(super) fn prompt(&self, viewer: PlayerId) -> Option<VotePrompt> {
         let active = self.auto_vote.as_ref()?;
-        let raw = (active.ticks_left as f32 * rate.dt()).ceil() as u32;
-        let seconds_left = if raw <= 5 { raw } else { raw.div_ceil(5) * 5 }.min(255) as u8;
+        let seconds_left = active
+            .deadline
+            .saturating_duration_since(self.now)
+            .as_millis()
+            .div_ceil(1000)
+            .min(255) as u8;
         let my_vote = active.choices.get(&viewer).copied().unwrap_or(0);
         let options = std::array::from_fn(|i| VoteOptionInfo {
             label: active.labels[i],
@@ -245,51 +256,38 @@ impl Ballot {
             options,
         })
     }
-    fn pick_candidates(
+    fn candidates(
         &self,
         s: &Services<'_>,
-        available: &[usize],
+        available: impl Iterator<Item = usize>,
     ) -> arrayvec::ArrayVec<usize, 5> {
         let maps = &s.setup().rotation;
         let start = maps
             .iter()
             .position(|n| n.eq_ignore_ascii_case(s.name()))
             .map_or(0, |i| i + 1);
-        let mut out = arrayvec::ArrayVec::<usize, 5>::new();
-        // Nominated maps first, ordered by nomination count desc then rotation order.
-        let mut nominated: Vec<(usize, usize)> = available
-            .iter()
-            .copied()
-            .filter_map(|idx| {
-                let c = self
-                    .voters
-                    .iter()
-                    .filter(|v| v.nomination == Some(idx))
-                    .count();
-                (c > 0).then_some((idx, c))
-            })
-            .collect();
-        nominated.sort_by_key(|&(idx, c)| {
-            (
-                std::cmp::Reverse(c),
-                (idx + maps.len() - start) % maps.len().max(1),
-            )
-        });
-        for (idx, _) in nominated {
-            if out.try_push(idx).is_err() {
-                return out;
-            }
+        let mut counts = HashMap::<usize, usize>::new();
+        for index in self.voters.iter().filter_map(|v| v.nomination) {
+            *counts.entry(index).or_default() += 1;
         }
-        // Fill remaining slots from available maps in rotation order.
-        let mut rest: Vec<usize> = available
-            .iter()
-            .copied()
-            .filter(|idx| !out.contains(idx))
-            .collect();
-        rest.sort_by_key(|&idx| (idx + maps.len() - start) % maps.len().max(1));
-        for idx in rest {
-            if out.try_push(idx).is_err() {
-                break;
+        let key = |i: usize| {
+            (
+                std::cmp::Reverse(counts.get(&i).copied().unwrap_or_default()),
+                (i + maps.len() - start) % maps.len(),
+            )
+        };
+        // Stable top five, bounded even for a very large catalog.
+        let mut out = arrayvec::ArrayVec::<usize, 5>::new();
+        for idx in available.filter(|&i| {
+            maps.get(i)
+                .is_some_and(|m| !m.eq_ignore_ascii_case(s.name()))
+        }) {
+            let at = out.partition_point(|&i| key(i) <= key(idx));
+            if at < out.capacity() {
+                if out.is_full() {
+                    out.pop();
+                }
+                out.insert(at, idx);
             }
         }
         out
@@ -302,19 +300,18 @@ impl Ballot {
         remaining_secs: u64,
     ) -> bool {
         if self.control != Control::Vote
-            || self.rotation_planned
-            || self.auto_vote_fired
+            || self.access != BallotAccess::Open
             || self.auto_vote.is_some()
-            || matches!(self.result, Some(Decision::Rotate { .. }))
+            || self.result.is_some()
             || self.voters.is_empty()
         {
             return false;
         }
-        let candidates = self.pick_candidates(s, available);
+        let candidates = self.candidates(s, available.iter().copied());
         if candidates.is_empty() {
             return false;
         }
-        self.auto_vote_fired = true;
+        self.election_id = self.election_id.wrapping_add(1);
         let mut labels = [ArrayString::<48>::new(); 5];
         let _ = write!(labels[0], "Yes · Reset to {reset_mins}:00");
         let _ = write!(labels[1], "No · Vote next map");
@@ -323,7 +320,7 @@ impl Ballot {
                 reset_mins,
                 candidates,
             },
-            ticks_left: s.physics().rate.ticks(AUTO_VOTE_SECONDS).max(1),
+            deadline: self.now + STAGE,
             tallies: [0; 5],
             choices: HashMap::new(),
             labels,
@@ -348,21 +345,17 @@ impl Ballot {
         );
         true
     }
-    pub(super) fn tick(&mut self, s: &mut Services<'_>) {
-        self.cooldown = self.cooldown.saturating_sub(1);
-        let Some(active) = self.auto_vote.as_mut() else {
-            return;
-        };
-        if self.voters.is_empty() {
-            self.auto_vote = None;
-            return;
-        }
-        active.ticks_left = active.ticks_left.saturating_sub(1);
-        if active.ticks_left == 0 {
-            self.finish_auto_vote(s);
+    pub(super) fn advance(&mut self, s: &mut Services<'_>, now: Instant) {
+        self.now = now;
+        // An overdue turn can cross both deadlines. Do not extend the next
+        // stage by the scheduler delay. An early unanimous result starts it now.
+        while let Some(deadline) = self.auto_vote.as_ref().map(|v| v.deadline)
+            && now >= deadline
+        {
+            self.finish_auto_vote(s, deadline);
         }
     }
-    fn finish_auto_vote(&mut self, s: &mut Services<'_>) {
+    fn finish_auto_vote(&mut self, s: &mut Services<'_>, ended: Instant) {
         let Some(active) = self.auto_vote.take() else {
             return;
         };
@@ -374,9 +367,9 @@ impl Ballot {
                 let yes = active.tallies[0];
                 let no = active.tallies[1];
                 if yes > no {
-                    self.auto_vote_fired = false;
-                    self.scheduled_next = None;
-                    self.result = Some(Decision::ResetLease);
+                    self.result = Some(BallotDecision::ResetLease {
+                        election_id: self.election_id,
+                    });
                     for v in &mut self.voters {
                         v.ready = false;
                         v.extend = false;
@@ -403,7 +396,7 @@ impl Ballot {
                         stage: VoteStage::Map {
                             candidates: candidates.clone(),
                         },
-                        ticks_left: s.physics().rate.ticks(AUTO_VOTE_SECONDS).max(1),
+                        deadline: ended + STAGE,
                         tallies: [0; 5],
                         choices: HashMap::new(),
                         labels,
@@ -423,8 +416,11 @@ impl Ballot {
                         format_args!("{}", line.text),
                     );
                 } else if let Some(&only) = candidates.first() {
-                    self.scheduled_next = Some(only);
-                    self.result = Some(Decision::ScheduleNext(only));
+                    self.result = Some(BallotDecision::Select {
+                        election_id: self.election_id,
+                        map: only,
+                        rtv: None,
+                    });
                     if let Some(name) = s.setup().rotation.get(only).cloned() {
                         s.announce(
                             crate::Topic::Events,
@@ -445,8 +441,11 @@ impl Ballot {
                     }
                 }
                 if let Some(&winner) = candidates.get(best) {
-                    self.scheduled_next = Some(winner);
-                    self.result = Some(Decision::ScheduleNext(winner));
+                    self.result = Some(BallotDecision::Select {
+                        election_id: self.election_id,
+                        map: winner,
+                        rtv: None,
+                    });
                     if let Some(name) = s.setup().rotation.get(winner).cloned() {
                         s.announce(
                             crate::Topic::Events,
@@ -459,12 +458,10 @@ impl Ballot {
             }
         }
     }
-    pub(super) fn extend(&mut self, rate: carve_sim::TickRate) {
-        self.result = Some(Decision::Extend(EXTENSION));
-        self.cooldown = rate.ticks(EXTENSION.as_secs_f32());
+    fn extend(&mut self) {
+        self.result = Some(BallotDecision::Extend);
+        self.cooldown = Some(self.now + EXTENSION);
         self.auto_vote = None;
-        self.auto_vote_fired = false;
-        self.scheduled_next = None;
         for v in &mut self.voters {
             v.ready = false;
             v.extend = false;
@@ -496,7 +493,7 @@ impl Ballot {
             false
         };
         if conclude {
-            self.finish_auto_vote(s);
+            self.finish_auto_vote(s, self.now);
         }
     }
 }
@@ -521,33 +518,12 @@ fn choose(s: &Services<'_>, args: &str) -> Result<usize> {
 
 impl Ballot {
     fn winner(&self, s: &Services<'_>) -> Option<usize> {
-        if let Some(chosen) = self.scheduled_next {
-            return Some(chosen);
+        if let BallotAccess::Selected(index) = self.access {
+            return Some(index);
         }
-        let maps = &s.setup().rotation;
-        let start = maps
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(s.name()))
-            .map_or(0, |i| i + 1);
-        // Prefer the next level in cycle order when nominations tie.
-        let mut order = (0..maps.len()).map(|i| (start + i) % maps.len());
-        let next = order.find(|&i| !maps[i].eq_ignore_ascii_case(s.name()))?;
-        // At most one candidate per active player, regardless of library size.
-        self.voters
-            .iter()
-            .filter_map(|v| v.nomination)
-            .min_by_key(|&i| {
-                let count = self
-                    .voters
-                    .iter()
-                    .filter(|v| v.nomination == Some(i))
-                    .count();
-                (
-                    std::cmp::Reverse(count),
-                    (i + maps.len() - start) % maps.len(),
-                )
-            })
-            .or(Some(next))
+        self.candidates(s, 0..s.setup().rotation.len())
+            .first()
+            .copied()
     }
 }
 
@@ -602,7 +578,7 @@ impl Ballot {
         let done = !self.voters.is_empty() && active.choices.len() >= self.voters.len();
         r.notify(Tone::Vote, format_args!("Voted #{choice} • {label}"));
         if done {
-            self.finish_auto_vote(s);
+            self.finish_auto_vote(s, self.now);
         }
         Ok(())
     }
@@ -646,18 +622,22 @@ impl Ballot {
             }
         }
         ensure!(
-            !self.rotation_planned && !matches!(self.result, Some(Decision::Rotate { .. })),
+            self.access != BallotAccess::Locked && self.result.is_none(),
             "Map change already pending"
         );
         if matches!(cmd.action, Action::Extend | Action::RockTheVote) {
             ensure!(
-                self.cooldown == 0,
+                self.cooldown.is_none_or(|until| self.now >= until),
                 "Channel extended, voting reopens in {}s",
-                (self.cooldown as f32 * s.physics().rate.dt()).ceil()
+                self.cooldown
+                    .unwrap_or(self.now)
+                    .saturating_duration_since(self.now)
+                    .as_millis()
+                    .div_ceil(1000)
             );
         }
         let winner = self.winner(s).context("No other maps in rotation")?;
-        let ballot_locked = self.auto_vote.is_some() || self.scheduled_next.is_some();
+        let ballot_locked = self.auto_vote.is_some() || self.access != BallotAccess::Open;
         let voter = self
             .voters
             .iter_mut()
@@ -686,16 +666,12 @@ impl Ballot {
             }
             Action::Extend => {
                 ensure!(cmd.args.is_empty(), "Use !extend");
-                ensure!(
-                    !matches!(self.result, Some(Decision::ResetLease)),
-                    "Map extend already pending"
-                );
                 voter.ready = false;
                 voter.extend = true;
                 let votes = self.voters.iter().filter(|v| v.extend).count();
                 let needed = (self.voters.len() * 3).div_ceil(5);
                 if votes >= needed {
-                    self.extend(s.physics().rate);
+                    self.extend();
                     write!(note, "Channel extended by 5 min  •  {votes}/{needed}")?;
                 } else {
                     write!(note, "{} voted to extend  •  {votes}/{needed}", r.name)?;
@@ -709,16 +685,18 @@ impl Ballot {
                 let name = &s.setup().rotation[winner];
                 if votes >= needed {
                     write!(note, "RTV passed  {votes}/{needed}  •  Changing to {name}")?;
-                    self.last_rtv_voters = self
+                    let voters = self
                         .voters
                         .iter()
                         .filter(|v| v.ready)
                         .map(|v| v.id)
                         .collect();
                     self.auto_vote = None;
-                    self.result = Some(Decision::Rotate {
+                    self.election_id = self.election_id.wrapping_add(1);
+                    self.result = Some(BallotDecision::Select {
+                        election_id: self.election_id,
                         map: winner,
-                        rtv: true,
+                        rtv: Some(voters),
                     });
                     for v in &mut self.voters {
                         v.ready = false;
@@ -733,7 +711,7 @@ impl Ballot {
             }
             _ => bail!("unknown vote command"),
         }
-        let tone = if matches!(self.result, Some(Decision::Rotate { .. })) {
+        let tone = if matches!(self.result, Some(BallotDecision::Select { .. })) {
             Tone::MapChange
         } else {
             Tone::Vote

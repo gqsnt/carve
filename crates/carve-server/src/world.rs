@@ -22,10 +22,6 @@ pub(crate) enum TravelTarget {
 }
 
 pub(crate) enum Upcall {
-    Rotate { map: usize, rtv: bool },
-    Extend(std::time::Duration),
-    ResetLease,
-    ScheduleNext,
     Travel(SessionId, TravelTarget),
     Chat(SessionId, chat::Intent),
     Moderate(SessionId, Moderation, Text),
@@ -259,16 +255,6 @@ impl World {
     pub(crate) fn route_chat(&mut self, id: usize, intent: chat::Intent) -> Result<()> {
         let from = self.session(id).context("not connected")?.session;
         self.emit(Upcall::Chat(from, intent))
-    }
-
-    pub(crate) fn ballot(&mut self) -> Option<Upcall> {
-        use carve_plugins::mapvote::Decision;
-        self.host.ballot().take().map(|vote| match vote {
-            Decision::Rotate { map, rtv } => Upcall::Rotate { map, rtv },
-            Decision::Extend(duration) => Upcall::Extend(duration),
-            Decision::ResetLease => Upcall::ResetLease,
-            Decision::ScheduleNext(_) => Upcall::ScheduleNext,
-        })
     }
 
     pub fn vote_prompt(&self, viewer: carve_db::AccountId) -> Option<carve_net::MapVote> {

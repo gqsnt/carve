@@ -14,8 +14,8 @@ impl ServerRuntime {
         if ch.waiters.is_some() {
             return Ok(());
         }
-        ensure!(ch.retry <= now, "channel temporarily unavailable");
-        if ch.planned.is_none() {
+        ensure!(ch.retry_at() <= now, "channel temporarily unavailable");
+        if ch.plan().is_none() {
             let (name, cursor) = self
                 .next_map(i, false)
                 .context("channel has no available map")?;
@@ -93,32 +93,49 @@ impl ServerRuntime {
         }
     }
     fn stale(&mut self, seq: i64) {
-        for ch in &mut self.channels {
+        for (i, ch) in self.channels.iter_mut().enumerate() {
             ch.pending.retain(|cmd| cmd.seq != seq);
-            if ch.planned.as_ref().and_then(|p| p.ack) != Some(seq) {
-                continue;
-            }
-            ch.activation = None;
-            if let Some(epoch) = ch.planned.take().and_then(|p| p.ready)
-                && let Some(w) = self.worlds.iter_mut().find(|w| w.epoch() == epoch)
-                && w.state == Lifecycle::Preparing
-            {
-                // A former head can go back to overtime. A newly preloaded
-                // world has no other custodian for its reservation.
-                w.state = Lifecycle::Despawned;
-            }
-            if let Some(head) = ch.head
-                && let Some(w) = self.worlds.iter_mut().find(|w| w.epoch() == head)
-            {
-                w.guard(|w| w.game.server.host.ballot().reset_cycle());
-            }
-            if let Some(ids) = ch.waiters.take() {
-                for (id, _) in ids {
-                    self.note(id, format_args!("Channel request cancelled"));
+            if ch.plan().and_then(|p| p.ack) == Some(seq) {
+                self.cancel_rotation(i);
+                if let Some(ids) = self.channels[i].waiters.take() {
+                    for (id, _) in ids {
+                        self.note(id, format_args!("Channel request cancelled"));
+                    }
                 }
+                break;
             }
-            self.dirty = true;
-            break;
+        }
+    }
+    fn retire_preload(&mut self, i: usize) {
+        let ready = self.channels[i].plan().and_then(|p| p.ready);
+        if let Some(w) = self.worlds.iter_mut().find(|w| Some(w.epoch()) == ready)
+            && w.state == Lifecycle::Preparing
+        {
+            w.state = Lifecycle::Despawned;
+        }
+        // A running job keeps its physical reservation until finish_load,
+        // which discards the obsolete ticket even for an identical map.
+        self.loader
+            .queue
+            .retain(|load| load.purpose != Purpose::Rotate(i));
+        self.occupancy = self.occupancy.wrapping_add(1);
+    }
+    pub(super) fn cancel_rotation(&mut self, i: usize) {
+        self.retire_preload(i);
+        self.channels[i].cancel();
+        self.project_access(i, true);
+        self.dirty = true;
+    }
+    fn project_access(&mut self, i: usize, reset: bool) {
+        if let Some(j) = self.head(i) {
+            let access = self.channels[i].access();
+            self.worlds[j].guard(|w| {
+                let b = w.game.server.host.ballot();
+                if reset {
+                    b.reset_state();
+                }
+                b.set_access(access);
+            });
         }
     }
     fn poll_control(&mut self) {
@@ -143,7 +160,7 @@ impl ServerRuntime {
                     if cmd.seq <= ch.finished_seq {
                         continue;
                     }
-                    if ch.planned.as_ref().and_then(|p| p.ack) == Some(cmd.seq) {
+                    if ch.plan().and_then(|p| p.ack) == Some(cmd.seq) {
                         if cmd.activated {
                             ch.activation = Some((cmd.seq, true));
                         }
@@ -164,19 +181,16 @@ impl ServerRuntime {
     }
     pub(super) fn failed(&mut self, i: usize, name: &str, now: Instant, why: anyhow::Error) {
         eprintln!("Hub could not load {name}  {why:#}");
-        if let Some(plan) = self.channels[i].planned.take() {
+        self.retire_preload(i);
+        if let Some(plan) = self.channels[i].abort(now, &self.rotation.config.hub) {
             self.outcome(i, plan.ack, false);
         }
+        self.project_access(i, true);
         if let Some(j) = self.head(i) {
-            let lease = now + seconds(self.config().rotation_seconds);
             self.worlds[j].guard(|w| {
-                w.game.server.host.ballot().reset_cycle();
                 w.game
                     .server
-                    .broadcast(format_args!("Could not load {name}. Current map retained."));
-                if let Lifecycle::Active { lease: current } = &mut w.state {
-                    *current = lease;
-                }
+                    .broadcast(format_args!("Could not load {name}. Current map retained."))
             });
         }
         if let Some(waiters) = self.channels[i].waiters.take() {
@@ -184,16 +198,12 @@ impl ServerRuntime {
                 self.note(id, format_args!("Channel temporarily unavailable"));
             }
         }
-        self.channels[i].retry = now + seconds(10);
         self.dirty = true;
     }
     pub(super) fn prewarm(&mut self, i: usize, epoch: u32, now: Instant) -> Result<()> {
         let j = self.find(epoch).context("prewarm target missing")?;
-        self.channels[i]
-            .planned
-            .as_mut()
-            .context("missing rotation plan")?
-            .ready = Some(epoch);
+        let w = &self.worlds[j];
+        self.channels[i].preloaded(epoch, w.name(), w.target.id)?;
         self.prewarm_wave(i, j, now);
         Ok(())
     }
@@ -203,7 +213,7 @@ impl ServerRuntime {
         };
         let fastdl = self.worlds[j].game.info.has(ServerInfo::FASTDL);
         let mut cursor = {
-            let Some(plan) = &self.channels[i].planned else {
+            let Some(plan) = self.channels[i].plan() else {
                 return;
             };
             plan.cursor
@@ -212,7 +222,7 @@ impl ServerRuntime {
         // cloning the RTV voter set on every scheduler tick.
         let mut batch = ArrayVec::<usize, 8>::new();
         {
-            let Some(plan) = &self.channels[i].planned else {
+            let Some(plan) = self.channels[i].plan() else {
                 return;
             };
             let world = &self.worlds[from];
@@ -237,13 +247,9 @@ impl ServerRuntime {
             }
         }
         for slot in batch {
-            self.guard_world(from, |hub| {
-                let _ = hub.prepare(from, slot, j, true, None, now);
-            });
+            let _ = self.prepare(from, slot, j, true, None, now);
         }
-        if let Some(plan) = &mut self.channels[i].planned {
-            plan.cursor = cursor;
-        }
+        self.channels[i].move_cursor(cursor);
     }
     pub(super) fn promote(&mut self, i: usize, to: usize, now: Instant) -> Result<bool> {
         self.promote_with_rtv(i, to, now, None)
@@ -253,7 +259,7 @@ impl ServerRuntime {
         i: usize,
         to: usize,
         now: Instant,
-        rtv_voters: Option<HashSet<carve_db::AccountId>>,
+        rtv_voters: Option<Arc<HashSet<carve_db::AccountId>>>,
     ) -> Result<bool> {
         let config = &self.rotation.config.hub;
         let overtime_seconds = config.overtime_seconds;
@@ -267,10 +273,11 @@ impl ServerRuntime {
             .context("promoted map outside channel")?;
         // A fault preparing the new head leaves the old head in service.
         let mut state = self.worlds[to].state;
-        state.promote(now, config)?;
+        let duration = config.rotation_seconds;
+        state.promote()?;
         let Some(()) = self.worlds[to].guarded(|w| {
             w.game.server.host.set_control(w.target.control);
-            w.game.server.host.ballot().reset_cycle();
+            w.game.server.host.ballot().reset_state();
             w.game.server.host.close_starts(false);
             w.game.server.host.set_overtime(false);
         }) else {
@@ -298,8 +305,7 @@ impl ServerRuntime {
         w.overrun_streak = 0;
         w.initial_movers = None;
         let ch = &mut self.channels[i];
-        ch.head = Some(epoch);
-        ch.cursor = cursor;
+        ch.activate(epoch, cursor, now, duration);
         println!(
             "Channel {}  {}  generation {}",
             ch.target.slug,
@@ -312,22 +318,13 @@ impl ServerRuntime {
     fn plan(&mut self, i: usize, now: Instant) {
         let countdown = self.config().countdown();
         if let Some(cmd) = self.channels[i].pending.pop_front() {
-            if cmd.activated {
-                self.channels[i].activation = Some((cmd.seq, true));
-            }
             if let Some(n) = self.channels[i].target.index(&cmd.map) {
-                let map = self.channels[i].target.maps()[n].clone();
-                if let Some(j) = self.head(i) {
-                    self.worlds[j].guard(|w| w.game.server.host.ballot().lock_for_rotation());
-                }
-                self.channels[i].planned = Some(RotationPlan {
-                    cursor: 0,
-                    map,
-                    due: now + countdown,
-                    ack: Some(cmd.seq),
-                    ready: None,
-                    rtv_voters: None,
-                });
+                let ch = &mut self.channels[i];
+                let map = ch.target.maps()[n].clone();
+                ch.activation = cmd.activated.then_some((cmd.seq, true));
+                ch.select(map, now + countdown, Some(cmd.seq), None);
+                self.project_access(i, false);
+                self.dirty = true;
             } else {
                 self.outcome(i, Some(cmd.seq), false);
             }
@@ -338,166 +335,113 @@ impl ServerRuntime {
         if w.target.control != Control::Vote || !w.state.active() {
             return;
         }
-        // A final disconnect can arrive before lifecycle advances to drain.
-        if w.target.presence == Presence::Lazy && w.population() == 0 {
-            w.guard(|w| {
-                w.game.server.ballot();
-            });
-            return;
-        }
-        let rotation_seconds = self.config().rotation_seconds;
-        let Some(request) = self.worlds[j].guarded(|w| w.game.server.ballot()) else {
-            return;
-        };
-        let Lifecycle::Active { mut lease } = self.worlds[j].state else {
-            return;
-        };
-        match &request {
-            Some(Upcall::Extend(d)) => {
-                lease = (lease + *d).min(now + seconds(u32::from(u16::MAX)));
-                self.worlds[j].state = Lifecycle::Active { lease };
-            }
-            Some(Upcall::ResetLease) => {
-                lease = now + seconds(rotation_seconds);
-                self.worlds[j].state = Lifecycle::Active { lease };
-            }
-            _ => {}
-        }
-        // Trigger the 3-minute pre-end Extend -> Map Vote when there is enough
-        // time for both 30s stages plus the rotation countdown.
-        const VOTE_LEAD_SECONDS: u32 = 180;
-        const MIN_AUTO_VOTE_ROOM: u32 = 65;
-        if request.is_none()
-            && rotation_seconds > VOTE_LEAD_SECONDS
-            && lease <= now + seconds(VOTE_LEAD_SECONDS)
-            && lease > now + countdown + seconds(MIN_AUTO_VOTE_ROOM)
-            && self.worlds[j].population() > 0
-            && !self.worlds[j].game.server.host.ballot().auto_vote_done()
-        {
-            let target_id = self.worlds[j].target.id;
-            let public = self.worlds[j].target.public();
-            let current = self.worlds[j].name().to_owned();
-            let available: Vec<usize> = self.worlds[j]
-                .target
-                .maps()
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    !m.eq_ignore_ascii_case(&current) && (!public || !self.busy(m, Some(target_id)))
-                })
-                .map(|(idx, _)| idx)
-                .collect();
-            let reset_mins = (rotation_seconds / 60).max(1) as u16;
-            let remaining_secs = lease.saturating_duration_since(now).as_secs();
-            self.worlds[j].guard(|w| {
-                let arena = w.game.server.arena.clone();
-                w.game.server.host.start_extend_vote(
-                    &arena.map,
-                    &available,
-                    reset_mins,
-                    remaining_secs,
-                );
-            });
-        }
-        let (map, due, rtv_voters) = if let Some(Upcall::Rotate { map: index, rtv }) = request {
-            let Some(name) = self.worlds[j].target.maps().get(index).cloned() else {
+        let enabled = w.game.server.host.setup().features.mapvote;
+        if enabled && w.population() != 0 {
+            let Some(request) = w.guarded(|w| {
+                let server = &mut w.game.server;
+                server.host.advance_ballot(&server.arena.map, now);
+                server.host.ballot().take()
+            }) else {
                 return;
             };
-            let voters = rtv.then(|| {
-                self.worlds[j]
-                    .game
-                    .server
-                    .host
-                    .ballot()
-                    .take_rtv_voters()
-                    .into_iter()
-                    .collect()
-            });
-            (name, now + countdown, voters)
-        } else if lease <= now + countdown {
-            let due = lease;
-            let scheduled_name = self.worlds[j]
-                .game
-                .server
-                .host
-                .ballot()
-                .scheduled_next()
-                .and_then(|idx| self.worlds[j].target.maps().get(idx).cloned());
-            let voted = scheduled_name.as_ref().filter(|m| {
-                !self.worlds[j].target.public() || !self.busy(m, Some(self.worlds[j].target.id))
-            });
-            let map = match voted {
-                Some(m) => m.clone(),
-                None => match self.next_map(i, true) {
-                    Some((m, _)) => {
-                        if let Some(wanted) = scheduled_name {
-                            self.worlds[j].guard(|w| {
-                                w.game.server.broadcast(format_args!(
-                                    "Voted map {wanted} is busy on another channel • changing to {m}"
-                                ));
-                            });
-                        }
-                        m
-                    }
-                    None => return,
-                },
-            };
-            (map, due, None)
-        } else {
+            if let Some(decision) = request {
+                self.channels[i].consume(decision, now, &self.rotation.config.hub);
+                self.project_access(i, false);
+                self.dirty = true;
+            } else if self.channels[i].should_open(now, self.config(), self.occupancy) {
+                self.open_vote(i, j, now);
+            }
+        } else if enabled
+            && (!self.channels[i].armed() || w.game.server.host.ballot().pending().is_some())
+        {
+            self.channels[i].rearm();
+            self.project_access(i, true);
+        }
+        let ch = &self.channels[i];
+        let Some(due) = ch
+            .lease()
+            .filter(|due| *due <= now + countdown && ch.plan().is_none())
+        else {
             return;
         };
-        self.worlds[j].guard(|w| w.game.server.host.ballot().lock_for_rotation());
-        self.channels[i].planned = Some(RotationPlan {
-            cursor: 0,
-            map,
-            due,
-            ack: None,
-            ready: None,
-            rtv_voters,
-        });
+        let name = match ch.selected() {
+            Some(map) => map.to_owned(),
+            None => match self.next_map(i, true) {
+                Some((name, _)) => name,
+                None => return,
+            },
+        };
+        self.channels[i].select(name, due, None, None);
+        self.project_access(i, false);
         self.dirty = true;
+    }
+    fn open_vote(&mut self, i: usize, j: usize, now: Instant) {
+        let Some(lease) = self.channels[i].lease() else {
+            return;
+        };
+        #[cfg(feature = "test-support")]
+        {
+            self.channels[i].candidate_builds += 1;
+        }
+        // A pool is immutable for a head. A negative result remains valid
+        // until a public reservation is added or removed.
+        let w = &self.worlds[j];
+        let available: Vec<_> = w
+            .target
+            .maps()
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                !name.eq_ignore_ascii_case(w.name())
+                    && (!w.target.public() || !self.busy(name, Some(w.target.id)))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let minutes = (self.config().rotation_seconds / 60).max(1) as u16;
+        let remaining = lease.saturating_duration_since(now).as_secs();
+        let election = self.worlds[j]
+            .guarded(|w| {
+                let server = &mut w.game.server;
+                server
+                    .host
+                    .start_extend_vote(&server.arena.map, &available, minutes, remaining)
+                    .then(|| server.host.ballot().election_id())
+            })
+            .flatten();
+        self.channels[i].opened(election, self.occupancy);
     }
     fn delay(&mut self, i: usize, now: Instant) {
         let Some(j) = self.head(i) else { return };
-        let Some(plan) = &mut self.channels[i].planned else {
-            return;
-        };
-        if plan.due > now + self.rotation.config.hub.countdown() {
-            return;
-        }
-        self.worlds[j].guard(|w| {
-            let Lifecycle::Active { lease } = &mut w.state else {
-                return;
-            };
-            w.game.server.host.delay_rotation();
-            if let Some(Upcall::Extend(extension)) = w.game.server.ballot() {
-                plan.due = now + extension;
-                *lease = plan.due;
+        if self.channels[i].delay(now, self.rotation.config.hub.countdown()) {
+            self.worlds[j].guard(|w| {
                 w.game
                     .server
-                    .broadcast(format_args!("Rotation delayed — protecting active runs"));
-            }
-        });
+                    .broadcast(format_args!("Rotation delayed — protecting active runs"))
+            });
+        }
     }
     pub(super) fn rotate(&mut self, i: usize, now: Instant) -> Result<()> {
         if self.channels[i].acknowledge.is_some() || self.loading(Purpose::Wake(i)) {
             return Ok(());
         }
-        if self.channels[i].planned.is_none() {
+        if self.channels[i].plan().is_none() {
             self.plan(i, now);
         }
         let ch = &self.channels[i];
-        let Some(plan) = ch.planned.as_ref() else {
+        let Some(plan) = ch.plan() else {
             return Ok(());
         };
         // The channel may be dormant while its old head still tears down.
         // Leave the durable plan in place until the dedicated slot is free.
-        if ch.head.is_none()
+        if ch.head().is_none()
             && self
                 .retiring
                 .iter()
                 .any(|r| r.reservation.slot == Slot::Head(ch.target.id))
         {
+            return Ok(());
+        }
+        if now < ch.retry_at() {
             return Ok(());
         }
         if let Some(epoch) = plan.ready {
@@ -519,14 +463,21 @@ impl ServerRuntime {
             {
                 self.prewarm_wave(i, to, now);
             } else if now >= plan.due {
-                let plan = self.channels[i].planned.take().context("missing plan")?;
+                let ack = plan.ack;
+                let voters = plan.rtv_voters.clone();
                 let promoted = match self.find(epoch) {
-                    Some(to) => self.promote_with_rtv(i, to, now, plan.rtv_voters),
-                    None => Ok(false),
+                    Some(to)
+                        if self.worlds[to].name() == plan.map
+                            && self.worlds[to].target.id == ch.target.id =>
+                    {
+                        self.promote_with_rtv(i, to, now, voters)
+                    }
+                    _ => Ok(false),
                 };
                 match promoted {
                     Ok(true) => {
-                        self.outcome(i, plan.ack, true);
+                        self.channels[i].complete();
+                        self.outcome(i, ack, true);
                         for (id, attempt) in self.channels[i].waiters.take().unwrap_or_default() {
                             if self.attempt(id) != Some(attempt) {
                                 continue;
@@ -535,11 +486,15 @@ impl ServerRuntime {
                         }
                     }
                     other => {
-                        if let Some(j) = self.head(i) {
-                            self.worlds[j].guard(|w| w.game.server.host.ballot().reset_cycle());
-                        }
-                        self.outcome(i, plan.ack, false);
-                        other?;
+                        let map = self.channels[i].plan().context("missing plan")?.map.clone();
+                        self.failed(
+                            i,
+                            &map,
+                            now,
+                            other
+                                .err()
+                                .unwrap_or_else(|| anyhow::anyhow!("promotion failed")),
+                        );
                     }
                 }
             }
@@ -548,10 +503,10 @@ impl ServerRuntime {
             .iter()
             .position(|w| !w.quarantined && w.target.id == ch.target.id && w.name() == plan.map)
         {
-            if ch.head == Some(self.worlds[j].epoch()) {
+            if ch.head() == Some(self.worlds[j].epoch()) {
                 // Recovery of an already promoted head is idempotent.
                 let ack = plan.ack;
-                self.channels[i].planned = None;
+                self.channels[i].complete();
                 let promoted = self.promote(i, j, now)?;
                 self.outcome(i, ack, promoted);
             } else {
@@ -593,25 +548,22 @@ impl ServerRuntime {
                 Presence::Above(n) => population >= usize::from(n),
                 _ => false,
             };
-            if hot && ch.planned.is_none() {
+            if hot && ch.plan().is_none() {
                 if let Some(j) = self.head(i) {
                     if self.worlds[j].state.is_draining() {
                         self.promote(i, j, now)?;
                     }
-                } else if ch.waiters.is_none() && now >= ch.retry && self.wake(i, now).is_err() {
-                    self.channels[i].retry = now + seconds(1);
+                } else if ch.waiters.is_none() && now >= ch.retry_at() && self.wake(i, now).is_err()
+                {
+                    self.channels[i].defer_wake(now);
                 }
             }
         }
         let overtime = self.config().overtime_seconds;
         for w in &mut self.worlds {
             let epoch = w.epoch();
-            let planned_due = self
-                .channels
-                .iter()
-                .find(|ch| ch.head == Some(epoch))
-                .and_then(|ch| ch.planned.as_ref().map(|p| p.due));
-            w.guard(|world| world.sync_map_timer(now, overtime, planned_due));
+            let channel = self.channels.iter().find(|ch| ch.head() == Some(epoch));
+            w.guard(|world| world.sync_map_timer(now, overtime, channel));
         }
         self.start_load(now)
     }
