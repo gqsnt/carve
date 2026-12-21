@@ -461,6 +461,17 @@ impl Lobby {
                 .map_or(addr, Official::address),
         )
     }
+    pub fn same_hub(&self, endpoint: Target) -> bool {
+        let Some(current) = self.options.connect.filter(|_| self.live.current_hub) else {
+            return false;
+        };
+        if endpoint.literal() == Some(current) {
+            return true;
+        }
+        Official::named(endpoint)
+            .or_else(|| endpoint.literal().and_then(Official::at))
+            .is_some_and(|target| self.options.profile.official(current) == Some(target))
+    }
     fn connect_hub(addr: SocketAddr) -> Result<Intent> {
         Ok(if let Some(h) = Official::at(addr) {
             Intent::Link(Link {
@@ -836,16 +847,7 @@ impl Lobby {
             }
             Action::Steam => self.steam_action()?,
             Action::Go => return self.go(),
-            Action::Quit
-                if self.page == Page::Home
-                    && self.root()
-                    && self.directory == Directory::Hubs
-                    && !self.has_session()
-                    && !self.live.current_hub =>
-            {
-                return Ok(Intent::Quit);
-            }
-            Action::Quit => {}
+            Action::Quit => return Ok(Intent::Quit),
             Action::Console if self.has_session() => return Ok(Intent::Console),
             Action::Console => {
                 self.console.options = self.options.profile.data.hud.options;
@@ -1077,6 +1079,22 @@ mod tests {
             assert_eq!(menu.key(Enter, None, false), Intent::Link(link));
             menu.open(Page::Home);
         }
+        let surf = OFFICIAL[0];
+        let bhop = OFFICIAL[1];
+        assert!(!menu.same_hub(surf.endpoint()?));
+        menu.live.current_hub = true;
+        menu.options.connect = Some(surf.address());
+        assert!(menu.same_hub(surf.endpoint()?));
+        assert!(menu.same_hub(Target::Ip(surf.address())));
+        assert!(!menu.same_hub(bhop.endpoint()?));
+        let rotated: SocketAddr = "203.0.113.10:27025".parse()?;
+        menu.options.profile.bind_official_test(surf, rotated)?;
+        menu.options.connect = Some(rotated);
+        assert!(menu.same_hub(surf.endpoint()?));
+        assert!(menu.same_hub(Target::Ip(surf.address())));
+        assert!(!menu.same_hub(bhop.endpoint()?));
+        menu.live.current_hub = false;
+        menu.options.connect = None;
         menu.open(Page::Connect);
         menu.insert("localhost:27025");
         assert!(menu.resolving() && menu.wake_after().is_some());
@@ -1121,7 +1139,11 @@ mod tests {
         assert_eq!(m.key(Escape, None, false), Intent::None);
         assert_eq!(m.page, Page::Maps);
         assert_eq!(m.key(Escape, None, false), Intent::Resume);
-        assert_eq!(m.action(Action::Quit), Intent::None);
+        assert_eq!(m.key(KeyQ, None, false), Intent::None);
+        assert_eq!(m.action(Action::Quit), Intent::Quit);
+        m.palette(true);
+        m.insert("quit");
+        assert_eq!(m.key(Enter, None, false), Intent::Quit);
         Ok(())
     }
 

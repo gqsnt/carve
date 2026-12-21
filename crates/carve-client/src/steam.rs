@@ -188,7 +188,11 @@ impl Login {
 
     fn cancel(&mut self, profile: &mut Profile) -> Result<()> {
         if let Some(save) = self.saving.take() {
-            let removed = fs::remove_file(profile.resolve(Path::new(FILE)));
+            let removed = match fs::remove_file(profile.resolve(Path::new(FILE))) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
             profile.update(|c| {
                 c.auth_ticket = save.previous;
                 Ok(())
@@ -242,8 +246,11 @@ impl Lobby {
             Ok(Some((_, claim))) if claim.provider.as_str() == "steam" => {
                 self.steam.claim = Some(claim)
             }
-            Err(e) => self.error(e),
-            _ => {}
+            Err(e) => {
+                self.steam.claim = None;
+                self.error(e);
+            }
+            _ => self.steam.claim = None,
         }
     }
 
@@ -278,11 +285,21 @@ impl Lobby {
     }
 
     pub fn poll_steam(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(claim) = self.steam.claim
+            && auth::now() >= claim.exp
+        {
+            self.steam.claim = None;
+            self.hits.clear();
+            self.hover = None;
+            self.error(EXPIRED);
+            changed = true;
+        }
         let Some(login) = &mut self.steam.login else {
-            return false;
+            return changed;
         };
         let result = match login.poll(&mut self.options.profile) {
-            Ok(None) => return false,
+            Ok(None) => return changed,
             Ok(Some(claim)) => Ok(claim),
             Err(e) => login.cancel(&mut self.options.profile).and(Err(e)),
         };

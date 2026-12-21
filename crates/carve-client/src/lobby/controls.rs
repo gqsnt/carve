@@ -501,7 +501,14 @@ impl Lobby {
             KeyF if self.directory_page() => Some(Action::Favorite(self.selected)),
             KeyC if self.page == Page::Home => Some(Action::Open(Page::Connect)),
             KeyS if self.page == Page::Home => Some(Action::Open(Page::Settings)),
-            KeyQ if self.page == Page::Home => Some(Action::Quit),
+            KeyQ if self.page == Page::Home
+                && self.root()
+                && self.directory == Directory::Hubs
+                && !self.has_session()
+                && !self.live.current_hub =>
+            {
+                Some(Action::Quit)
+            }
             KeyB if self.page == Page::Settings => Some(Action::Open(Page::Binds)),
             F5 if self.directory_page() || matches!(self.page, Page::Maps | Page::Connect) => {
                 Some(Action::Refresh)

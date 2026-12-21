@@ -439,6 +439,7 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Clone)]
 pub struct Ticket {
     key: SigningKey,
     cert: ArrayVec<u8, 512>,

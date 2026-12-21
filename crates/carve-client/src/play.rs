@@ -472,14 +472,19 @@ impl PreparedScene {
         o.progress.phase(crate::loading::Phase::Joining);
         let mut scene = self;
         let game = if let Some(address) = o.connect {
-            let ticket = o.ticket()?;
+            let fresh = if prior.is_none() { o.ticket()? } else { None };
+            let ticket = prior.map_or(fresh.as_ref(), carve_net::auth::Resume::ticket);
+            let name = match prior {
+                Some(r) => r.name().to_owned(),
+                None => o.connection_name(ticket)?,
+            };
             let mut remote = Remote::connect_resume(
                 address,
-                &o.connection_name(ticket.as_ref())?,
+                &name,
                 scene.arena.identity,
                 &scene.arena.map,
                 carve_net::auth::Credentials {
-                    ticket: ticket.as_ref(),
+                    ticket,
                     resume: prior,
                     trust: &carve_net::HubTrust::Pinned(vec![
                         scene.level.hub_key.context("missing verified Hub signer")?,

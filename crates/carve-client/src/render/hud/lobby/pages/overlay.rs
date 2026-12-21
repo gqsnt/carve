@@ -121,41 +121,23 @@ impl Canvas<'_> {
             "Ctrl + K",
             false,
         );
-        let quit = !m.has_session()
+        let root_hubs = !m.has_session()
             && !m.live.current_hub
             && m.page == Page::Home
             && m.root()
             && m.directory == Directory::Hubs;
         let direct = m.page == Page::Ranks && m.browse.direct && m.has_session();
-        let action = if quit {
-            Action::Quit
-        } else if direct {
-            Action::Resume
-        } else {
-            Action::Back
-        };
-        if m.has_session() || !m.live.current_hub || !m.root() || m.page != Page::Home {
+        let action = if direct { Action::Resume } else { Action::Back };
+        if !root_hubs
+            && (m.has_session() || !m.live.current_hub || !m.root() || m.page != Page::Home)
+        {
             let hot = self.hit(m, [end - 113., y - 21., 118., 42.], action);
-            let label = if quit {
-                "Quit"
-            } else if m.has_session() && (m.root() || direct) {
+            let label = if m.has_session() && (m.root() || direct) {
                 "Esc  Resume"
             } else {
                 "Esc  Back"
             };
-            self.right(
-                Body,
-                label,
-                end,
-                y,
-                if hot {
-                    WHITE
-                } else if quit {
-                    ALERT
-                } else {
-                    DULL
-                },
-            );
+            self.right(Body, label, end, y, if hot { WHITE } else { DULL });
         }
         match m.page {
             _ if m.directory_page() => self.servers(m, a),
@@ -354,6 +336,7 @@ impl Canvas<'_> {
             "Direct connect",
             false,
         );
+        self.quit_footer(m, a, false);
     }
 
     fn table_page(&mut self, m: &mut Menu<'_>, mut a: Area) {

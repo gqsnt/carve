@@ -408,6 +408,10 @@ fn unified_browse_preserves_filters_and_distinguishes_back_from_escape() -> Resu
                 palette.bounds,
                 [area.end() - 210., area.top - 134., 94., 36.]
             );
+            assert!(
+                m.hits.iter().any(|h| h.action == Action::Quit),
+                "{page:?} {size:?} missing Quit hit"
+            );
             for hit in &m.hits {
                 let [x, y, w, h] = hit.bounds;
                 assert!(

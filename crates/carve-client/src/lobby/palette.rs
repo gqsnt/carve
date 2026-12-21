@@ -120,6 +120,7 @@ impl Lobby {
         p.add("Play", "Direct connect", Action::Open(Page::Connect));
         p.add("Play", "Favorites", Action::Open(Page::Favorites));
         p.add("Settings", "Key bindings", Action::Open(Page::Binds));
+        p.add("Session", "Quit", Action::Quit);
         for section in Section::ALL {
             p.add("Settings", section.label(), Action::Section(section));
             for (i, f) in section.fields(&self.options).iter().enumerate() {

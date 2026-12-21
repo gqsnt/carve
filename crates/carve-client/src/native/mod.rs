@@ -175,6 +175,7 @@ struct Session {
     worker: Option<Loading>,
     retry: Option<RetryIntent>,
     requested_room: Option<loads::RoomRequest>,
+    requested_watch: Option<loads::WatchRequest>,
     cancel_until: Option<Instant>,
     queued_load: Option<Box<(Options, Entry)>>,
     visitor: Option<Box<carve_net::Remote>>,
@@ -282,6 +283,7 @@ impl Session {
         self.lobby.set_dialog(None);
         self.retry = None;
         self.requested_room = None;
+        self.requested_watch = None;
         self.cancel_until = None;
         self.lobby.browse = Default::default();
         if old.size != self.display.size() {
@@ -341,6 +343,7 @@ impl Session {
             worker: None,
             retry: None,
             requested_room: None,
+            requested_watch: None,
             cancel_until: None,
             transfer: Transfer::default(),
             queued_load: None,
@@ -440,6 +443,7 @@ impl Session {
     fn clear_load(&mut self) {
         self.retry = None;
         self.requested_room = None;
+        self.requested_watch = None;
         self.cancel_until = None;
         self.lobby.set_dialog(None);
     }
@@ -544,7 +548,8 @@ impl Session {
                     };
                     match join(Some(lease.as_ref())) {
                         Err(e) if lease.scene().is_some() && running() && map_mismatch(&e) => {
-                            join(None)?
+                            let landing = lease.landing();
+                            join(Some(&landing))?
                         }
                         result => result?,
                     }

@@ -9,7 +9,7 @@ pub(super) type Known = Arc<Mutex<BTreeMap<SocketAddr, Hash>>>;
 
 pub(super) type Answers = Arc<Mutex<BTreeMap<SocketAddr, Official>>>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Official {
     pub name: &'static str,
     pub host: &'static str,
@@ -127,6 +127,11 @@ impl Profile {
                 .insert(canonical(addr), h);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_official_test(&self, hub: Official, addr: SocketAddr) -> Result<()> {
+        self.bind_answer(hub.endpoint()?, addr)
     }
 
     pub(crate) fn official(&self, addr: SocketAddr) -> Option<Official> {

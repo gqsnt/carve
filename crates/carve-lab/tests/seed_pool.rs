@@ -178,6 +178,10 @@ fn seed_pool_rejects_bad_inputs_before_opening_a_writer() -> Result<()> {
             ),
             "incomplete track",
         ),
+        (
+            VOLUMES.replace("\"track\":0", "\"track\":1"),
+            "missing complete main track",
+        ),
         (mixed, "mixes stages and checkpoints"),
     ] {
         fs::write(p.dir.join("volumes.json"), volumes)?;

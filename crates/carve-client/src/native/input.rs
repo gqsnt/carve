@@ -178,6 +178,7 @@ impl Session {
             || matches!(intent, Intent::Browse(carve_net::browse::Ask::Leave))
         {
             self.requested_room = None;
+            self.requested_watch = None;
             if matches!(self.retry, Some(super::RetryIntent::Transfer(_))) {
                 self.retry = None;
             }
@@ -315,9 +316,19 @@ impl Session {
             Intent::Command(_) | Intent::Navigate(_) | Intent::Ask(..) => {
                 if let Some(visitor) = &mut self.visitor
                     && let Intent::Navigate(to) = intent
-                    && let Err(e) = visitor.navigate(to)
                 {
-                    self.lobby.error(e)
+                    match visitor.navigate(to) {
+                        Err(e) => self.lobby.error(e),
+                        Ok(()) => {
+                            if let carve_net::world::Navigate::Watch(target) = to {
+                                self.requested_watch = Some(super::loads::WatchRequest {
+                                    target,
+                                    attempt: 0,
+                                    sent: std::time::Instant::now(),
+                                });
+                            }
+                        }
+                    }
                 }
                 if let Screen::Game(p) = &mut self.screen {
                     let stance = p.game.stance();
@@ -375,6 +386,13 @@ impl Session {
                                 p.ui.message(&e.to_string());
                                 return Ok(false);
                             }
+                            if let carve_net::world::Navigate::Watch(target) = to {
+                                self.requested_watch = Some(super::loads::WatchRequest {
+                                    target,
+                                    attempt: p.game.attempt(),
+                                    sent: std::time::Instant::now(),
+                                });
+                            }
                         }
                         _ => {}
                     }
@@ -426,14 +444,22 @@ impl Session {
                         .error("Invitation expired when the attempt changed");
                     return Ok(false);
                 }
-                self.lobby.options.path = None;
-                self.lobby.options.connect = link.address.literal();
-                self.lobby.options.commands.clear();
-                self.lobby.options.link = Some(link);
-                if link.route == carve_client::link::Route::Hub {
-                    self.load_with(format!("Resolving… {}", link.address), super::Entry::Lobby)?;
+                if link.route == carve_client::link::Route::Hub && self.lobby.same_hub(link.address)
+                {
+                    self.lobby.open(Page::Home);
                 } else {
-                    self.load(link.address.to_string())?;
+                    self.lobby.options.path = None;
+                    self.lobby.options.connect = link.address.literal();
+                    self.lobby.options.commands.clear();
+                    self.lobby.options.link = Some(link);
+                    if link.route == carve_client::link::Route::Hub {
+                        self.load_with(
+                            format!("Resolving… {}", link.address),
+                            super::Entry::Lobby,
+                        )?;
+                    } else {
+                        self.load(link.address.to_string())?;
+                    }
                 }
             }
             Intent::Connect(addr) => {

@@ -770,14 +770,23 @@ impl Options {
         // Discovery is an untrusted routing hint. Only the signed preflight
         // selects the scene, download descriptors and signer for this Join.
         let preflight = |address, identity, trust: &carve_net::HubTrust| -> Result<_> {
-            let ticket = self.ticket()?;
+            let fresh = if route.is_none() {
+                self.ticket()?
+            } else {
+                None
+            };
+            let ticket = route.map_or(fresh.as_ref(), carve_net::auth::Resume::ticket);
+            let name = match route {
+                Some(prior) => prior.name().to_owned(),
+                None => self.connection_name(ticket)?,
+            };
             Ok(carve_net::Remote::manifest_for(
                 address,
-                &self.connection_name(ticket.as_ref())?,
+                &name,
                 identity,
                 carve_net::auth::Credentials {
                     trust,
-                    ticket: ticket.as_ref(),
+                    ticket,
                     resume: route,
                 },
                 &running,

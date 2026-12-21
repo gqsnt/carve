@@ -71,6 +71,10 @@ fn validated_zones(world: &World, mode: Mode, root: &Path, path: &Path) -> Resul
             track.track
         );
     }
+    ensure!(
+        courses.track(0).is_some_and(|t| t.complete),
+        "missing complete main track"
+    );
     Ok(courses.zones())
 }
 

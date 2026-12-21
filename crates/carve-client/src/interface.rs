@@ -684,6 +684,12 @@ impl Interface {
             let replay = intent.command().is_some_and(|c| {
                 use carve_plugins::command::Action;
                 matches!(c.action, Action::Replay | Action::Ghost)
+                    || c.action == Action::Spectate
+                        && (c.args.is_empty()
+                            || c.args
+                                .trim()
+                                .split_once(' ')
+                                .is_some_and(|(kind, _)| matches!(kind, "record" | "report")))
                     || carve_plugins::ReplayTarget::parse(c.args).is_some()
             }) || matches!(intent, Intent::Browse(_) | Intent::Ask(..));
             self.wait_for_camera(game, std::time::Instant::now(), replay, target);
@@ -1095,5 +1101,33 @@ fn ssj_commands_never_enter_the_session_queue() -> Result<()> {
     let bind = g.controls.key(key, true).context("no SSJ bind")?;
     assert_eq!(ui.event(&mut g, bind), Intent::Ssj(Cmd::Open));
     assert!(!carve_plugins::bindable("ssj"));
+    Ok(())
+}
+
+#[test]
+fn spectate_camera_requests_classify_bare_and_archived_replays() -> Result<()> {
+    let g = Game::local(
+        crate::test_level::cinema(carve_db::Sqlite::memory()?)?,
+        Default::default(),
+    )?;
+    for (intent, expected) in [
+        (Intent::Command(Text::from("!spec")?), true),
+        (Intent::Command(Text::from("!spec record 42")?), true),
+        (Intent::Command(Text::from("!spec report 7")?), true),
+        (Intent::Command(Text::from("!spec wr")?), true),
+        (Intent::Command(Text::from("!spec alice")?), false),
+        (
+            Intent::Navigate(carve_net::world::Navigate::Watch(carve_net::SessionId(9))),
+            false,
+        ),
+    ] {
+        let mut ui = Interface::default();
+        ui.request_camera(&g, intent);
+        assert_eq!(
+            ui.watch_request.as_ref().map(|w| w.replay),
+            Some(expected),
+            "{intent:?}"
+        );
+    }
     Ok(())
 }

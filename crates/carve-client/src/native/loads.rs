@@ -19,6 +19,20 @@ impl RoomRequest {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct WatchRequest {
+    pub target: carve_net::SessionId,
+    pub attempt: u64,
+    pub sent: Instant,
+}
+
+impl WatchRequest {
+    fn current(self, attempt: u64, now: Instant) -> bool {
+        self.attempt == attempt
+            && now.saturating_duration_since(self.sent) < Duration::from_secs(30)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Retry {
     deferred: bool,
     destination: Destination,
@@ -29,11 +43,21 @@ pub(super) struct Retry {
 impl Retry {
     // Bind only after an actual Prepare. A denied or same-world request
     // has no offer and can never become a retry. Private rooms are reaped
-    // on refusal, so those must be reopened by map rather than by epoch.
-    fn bind(destination: Destination, attempt: u64, map: &str, room: Option<RoomRequest>) -> Self {
-        let action = match room {
-            Some(room) if room.attempt == attempt && room.map.as_str() == map => {
+    // on refusal, so those must be reopened by map rather than by epoch,
+    // and cross-world Watch transfers must keep their target session.
+    fn bind(
+        destination: Destination,
+        attempt: u64,
+        map: &str,
+        room: Option<RoomRequest>,
+        watch: Option<WatchRequest>,
+    ) -> Self {
+        let action = match (room, watch) {
+            (Some(room), _) if room.attempt == attempt && room.map.as_str() == map => {
                 Intent::Browse(carve_net::browse::Ask::Solo(room.map))
+            }
+            (_, Some(watch)) if watch.attempt == attempt => {
+                Intent::Navigate(Navigate::Watch(watch.target))
             }
             _ => Intent::Navigate(Navigate::World(destination.world_epoch)),
         };
@@ -43,6 +67,14 @@ impl Retry {
             attempt,
             action,
         }
+    }
+
+    fn superseded(self, offer: Option<(Destination, Phase)>) -> bool {
+        offer.is_some_and(|(dest, _)| !dest.automatic() && dest != self.destination)
+    }
+
+    fn ready_to_dispatch(self, offer: Option<(Destination, Phase)>) -> bool {
+        self.deferred && offer.is_none_or(|(dest, phase)| dest.automatic() || phase == Phase::Abort)
     }
 }
 
@@ -122,10 +154,15 @@ impl Session {
         let attempt = self.attempt();
         self.requested_room
             .take_if(|r| !r.current(&self.lobby.browse, attempt, now));
+        self.requested_watch.take_if(|w| {
+            !w.current(attempt, now)
+                || matches!(&self.screen, Screen::Game(p) if p.game.view.focus == Some(w.target))
+        });
+        let offer_state = offer.map(|t| (t.destination, t.phase));
         if let Some(RetryIntent::Transfer(retry)) = self.retry {
-            if offer.is_some_and(|t| t.destination != retry.destination) {
+            if retry.superseded(offer_state) {
                 self.retry = None;
-            } else if retry.deferred && offer.is_none_or(|t| t.phase == Phase::Abort) {
+            } else if retry.ready_to_dispatch(offer_state) {
                 self.retry = None;
                 if retry.attempt == attempt {
                     self.dispatch(retry.action, None, None)?;
@@ -148,6 +185,7 @@ impl Session {
                     attempt,
                     map,
                     self.requested_room.take(),
+                    self.requested_watch.take(),
                 )));
                 self.dirty = true;
             }
@@ -161,6 +199,7 @@ impl Session {
                     attempt,
                     map,
                     self.requested_room.take(),
+                    self.requested_watch.take(),
                 )));
             }
             if let Screen::Game(p) = &mut self.screen
@@ -204,14 +243,43 @@ fn retry_is_bound_to_the_actual_offer_and_attempt() -> Result<()> {
         world_epoch: 7,
     };
     for (attempt, map) in [(9, "surf_test"), (8, "surf_other")] {
-        let r = Retry::bind(dest, attempt, map, room);
+        let r = Retry::bind(dest, attempt, map, room, None);
         assert_eq!(r.action, Intent::Navigate(Navigate::World(7)));
         assert_eq!(r.attempt, attempt);
         assert_eq!(r.destination, dest);
     }
     assert_eq!(
-        Retry::bind(dest, 8, &name, room).action,
+        Retry::bind(dest, 8, &name, room, None).action,
         Intent::Browse(carve_net::browse::Ask::Solo(name))
     );
+    let watch_req = WatchRequest {
+        target: carve_net::SessionId(42),
+        attempt: 8,
+        sent,
+    };
+    assert!(watch_req.current(8, sent));
+    assert!(!watch_req.current(9, sent));
+    assert!(!watch_req.current(8, sent + Duration::from_secs(30)));
+    let watch = Some(watch_req);
+    assert_eq!(
+        Retry::bind(dest, 8, "surf_other", None, watch).action,
+        Intent::Navigate(Navigate::Watch(carve_net::SessionId(42)))
+    );
+    assert_eq!(
+        Retry::bind(dest, 9, "surf_other", None, watch).action,
+        Intent::Navigate(Navigate::World(7))
+    );
+    let mut counter = 1;
+    let auto_offer = (Destination::allocate(&mut counter, 9, true), Phase::Prepare);
+    let explicit_offer = (
+        Destination::allocate(&mut counter, 10, false),
+        Phase::Prepare,
+    );
+    let mut retry = Retry::bind(dest, 8, "surf_other", None, watch);
+    assert!(!retry.superseded(Some(auto_offer)));
+    assert!(retry.superseded(Some(explicit_offer)));
+    retry.deferred = true;
+    assert!(retry.ready_to_dispatch(Some(auto_offer)));
+    assert!(!retry.ready_to_dispatch(Some(explicit_offer)));
     Ok(())
 }

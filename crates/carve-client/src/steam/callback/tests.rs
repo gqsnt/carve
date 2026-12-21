@@ -245,6 +245,15 @@ fn cancel_interrupts_a_partial_callback_and_expired_or_missing_profile_is_guest(
     m.load_steam();
     assert!(m.options.ticket()?.is_none() && m.steam.claim.is_none());
     assert_eq!(m.note.as_ref().map(|n| n.0.as_str()), Some(EXPIRED));
+    m.note = None;
+    let expired = issuer
+        .mint(7, "steam", "Test", KID, AUD, auth::now() - 1)?
+        .claim()?;
+    m.steam.claim = Some(expired);
+    assert!(m.poll_steam());
+    assert!(m.steam.claim.is_none());
+    assert_eq!(m.note.as_ref().map(|n| n.0.as_str()), Some(EXPIRED));
+    assert!(!m.poll_steam());
     fs::remove_dir_all(dir)?;
     Ok(())
 }

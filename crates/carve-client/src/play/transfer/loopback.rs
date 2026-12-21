@@ -955,3 +955,140 @@ fn live_escape_and_editor_dismissals_are_synchronous_while_tab_retains_the_cross
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn mid_session_steam_change_keeps_active_hub_preflight_bound() -> Result<()> {
+    let dir = directory()?;
+    let issuer = carve_net::auth::Issuer::generate()?;
+    let mut config: ServerConfig =
+        toml::from_str(include_str!("../../../../../config/bhop-eu.toml"))?;
+    config.database = dir.join("session.sqlite");
+    config.hub.key_file = dir.join("hub.seed");
+    config.maps_dir = dir.clone();
+    config.cache_enabled = false;
+    config.bind = "127.0.0.1:0".parse()?;
+    config.mapcycle = vec!["bhop_first".into(), "bhop_second".into()];
+    config.hub.capacity = 4;
+    config.auth.policy.issuer = issuer.public_key();
+    config.auth.policy.allow_guest = true;
+    for (index, (channel, name)) in config
+        .hub
+        .channels
+        .iter_mut()
+        .zip(&config.mapcycle)
+        .enumerate()
+    {
+        let mut bytes = floor();
+        let spawn = bytes
+            .windows(5)
+            .position(|w| w == b"0 0 1")
+            .context("spawn")?;
+        bytes[spawn + 4] += index as u8;
+        fs::write(dir.join(format!("{name}.bsp")), bytes)?;
+        channel.pool = Pool::Fixed(name.clone());
+        channel.capacity = 4;
+    }
+    let mut hub = ServerRuntime::bind(config.prepare(None, None)?)?;
+    let addr = hub.local_addr()?;
+    let ticket_path = dir.join("operator.ticket");
+    issuer
+        .mint(
+            77,
+            "steam",
+            "SignedRunner",
+            "dev",
+            "carve",
+            carve_net::auth::now() + 300,
+        )?
+        .save(&ticket_path)?;
+
+    let mut options =
+        crate::options::Options::parse(vec!["--no-config".into(), "--no-game".into()])?
+            .context("options")?;
+    options.maps_dir = dir.clone();
+    options.name = "GuestRunner".into();
+    options.select_remote(addr);
+
+    // 1. Connect as Guest, then install a Steam ticket mid-session.
+    let mut guest = visit(&mut hub, &options)?;
+    let guest_lease = guest.resume().context("guest lease")?.clone();
+    assert!(guest_lease.ticket().is_none());
+    assert_eq!(guest_lease.name(), "GuestRunner");
+    guest.navigate(Navigate::Channel(1))?;
+    let offer = loop {
+        guest.poll_lobby()?;
+        hub.step(Instant::now())?;
+        if let Some(t) = guest.transition() {
+            break t;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    options.profile.data.auth_ticket = Some(ticket_path.clone());
+    let route = guest_lease.preflight(offer);
+    let level = thread::scope(|scope| -> Result<_> {
+        let worker = scope.spawn(|| options.select_world(Some(&route), || true, true));
+        let start = Instant::now();
+        while !worker.is_finished() {
+            hub.step(Instant::now())?;
+            ensure!(
+                start.elapsed() < Duration::from_secs(6),
+                "preflight stalled"
+            );
+            thread::yield_now();
+        }
+        worker.join().ok().context("worker panicked")?
+    })?;
+    assert_eq!(level.info.context("info")?.map.as_str(), "bhop_first");
+    drop(guest);
+    for _ in 0..20 {
+        hub.step(Instant::now())?;
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // 2. Reconnect with the installed ticket, then sign out and delete it mid-session.
+    let mut signed = visit(&mut hub, &options)?;
+    let signed_lease = signed.resume().context("signed lease")?.clone();
+    assert!(signed_lease.ticket().is_some());
+    assert_eq!(signed_lease.name(), "SignedRunner");
+    signed.navigate(Navigate::Channel(2))?;
+    let offer = loop {
+        signed.poll_lobby()?;
+        hub.step(Instant::now())?;
+        if let Some(t) = signed.transition() {
+            break t;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    options.profile.data.auth_ticket = None;
+    fs::remove_file(&ticket_path)?;
+    let route = signed_lease.preflight(offer);
+    let level = thread::scope(|scope| -> Result<_> {
+        let worker = scope.spawn(|| options.select_world(Some(&route), || true, true));
+        let start = Instant::now();
+        while !worker.is_finished() {
+            hub.step(Instant::now())?;
+            ensure!(
+                start.elapsed() < Duration::from_secs(6),
+                "preflight stalled"
+            );
+            thread::yield_now();
+        }
+        worker.join().ok().context("worker panicked")?
+    })?;
+    assert_eq!(level.info.context("info")?.map.as_str(), "bhop_second");
+    let landing = signed_lease.landing();
+    let fallback = thread::scope(|scope| -> Result<_> {
+        let worker = scope.spawn(|| options.select_world(Some(&landing), || true, true));
+        let start = Instant::now();
+        while !worker.is_finished() {
+            hub.step(Instant::now())?;
+            ensure!(start.elapsed() < Duration::from_secs(6), "landing stalled");
+            thread::yield_now();
+        }
+        worker.join().ok().context("worker panicked")?
+    })?;
+    assert_eq!(fallback.info.context("info")?.map.as_str(), "bhop_first");
+    drop((signed, hub));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

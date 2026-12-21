@@ -224,6 +224,8 @@ pub struct Resume {
     grant: Option<Grant>,
     pub(crate) scene: Option<ServerInfo>,
     preview: u32,
+    ticket: Option<Arc<Ticket>>,
+    name: crate::Name,
 }
 impl Resume {
     /// Bind an auxiliary catalog handshake to the live Prepare. Never
@@ -234,6 +236,21 @@ impl Resume {
             preview: offer.destination.serial,
             ..self.clone()
         }
+    }
+    /// Fall back to landing discovery while retaining the active Hub session's
+    /// pinned signer and immutable login credential.
+    pub fn landing(&self) -> Self {
+        Self {
+            scene: None,
+            preview: 0,
+            ..self.clone()
+        }
+    }
+    pub fn ticket(&self) -> Option<&Ticket> {
+        self.ticket.as_deref()
+    }
+    pub fn name(&self) -> &str {
+        &self.name
     }
     pub fn scene(&self) -> Option<ServerInfo> {
         self.scene
@@ -355,6 +372,8 @@ impl Initiator {
                     grant: None,
                     scene: None,
                     preview: 0,
+                    ticket: ticket.cloned().map(Arc::new),
+                    name: self.hello.name,
                 })
             }
         } else if local && matches!(trust, HubTrust::AllowUnsignedLocalOnly) && resume.is_none() {
@@ -388,6 +407,8 @@ mod tests {
             grant: None,
             scene: None,
             preview: 0,
+            ticket: None,
+            name: crate::Name::from("runner").context("name")?,
         };
         resume.update(&data)?;
         let mut route = Buffer::<MAX_PACKET>::default();

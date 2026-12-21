@@ -11,6 +11,7 @@ const RAISED: Color = [23, 42, 59, 255];
 const ACTIVE: Color = [25, 76, 80, 255];
 const UNDER: Color = [6, 17, 29, 235];
 const SLATE: Color = [137, 164, 188, 255];
+const QUIT_GAP: f32 = 88.;
 
 #[derive(Clone, Copy)]
 struct Area {
@@ -182,26 +183,46 @@ impl Canvas<'_> {
         }
     }
 
+    fn quit_footer(&mut self, m: &mut Menu<'_>, a: Area, divider: bool) {
+        let r = [a.end() - 72., a.footer - 18., 72., 36.];
+        let hot = self.hit(m, r, Action::Quit);
+        if divider {
+            self.rect([r[0] - 9., a.footer - 11., 1., 22.], 0., LINE);
+        }
+        if hot {
+            self.rect(r, 7., RAISED);
+            self.shape(r, 7., 1., 0., LINE);
+        }
+        self.center(
+            Body,
+            "Quit",
+            r[0] + r[2] * 0.5,
+            a.footer,
+            if hot { WHITE } else { ALERT },
+        );
+    }
+
     fn footer(&mut self, m: &mut Menu<'_>, a: Area, tip: &str) {
         let label = if let Some((s, err)) = &m.note {
             (&**s, if *err { ALERT } else { MINT })
         } else {
             (tip, DULL)
         };
+        let paged = m.count() > m.out.visible;
         self.text(
             Body,
             self.fit(
                 Body,
                 label.0,
-                a.w - if m.count() > m.out.visible { 258. } else { 16. },
+                a.w - QUIT_GAP - if paged { 258. } else { 16. },
             ),
             a.x,
             a.footer,
             label.1,
         );
         let end = (m.out.offset + m.out.visible).min(m.count());
-        if m.count() > m.out.visible {
-            let right = a.end();
+        if paged {
+            let right = a.end() - QUIT_GAP;
             let text = caption!("{}-{}  /  {}", m.out.offset + 1, end, m.count());
             self.right(Mono, &text, right - 116., a.footer, DULL);
             for (n, key) in [(-1, "↑"), (1, "↓")] {
@@ -215,6 +236,7 @@ impl Canvas<'_> {
                 );
             }
         }
+        self.quit_footer(m, a, paged);
     }
 
     fn tiers(&mut self, m: &mut Menu<'_>, a: Area, mask: u16) {
@@ -541,10 +563,11 @@ impl Canvas<'_> {
             }
         }
         self.scrollbar(m, a, a.top + 51.);
+        let right = a.end() - QUIT_GAP;
         if rows > 0 {
             self.button(
                 m,
-                [a.end() - 149., a.footer - 19., 149., 38.],
+                [right - 149., a.footer - 19., 149., 38.],
                 Action::Go,
                 "Connect",
                 true,
@@ -557,7 +580,18 @@ impl Canvas<'_> {
             ),
             |(s, e)| (s.as_str(), if *e { ALERT } else { MINT }),
         );
-        self.text(Body, self.fit(Body, msg, a.w - 160.), a.x, a.footer, color);
+        self.text(
+            Body,
+            self.fit(
+                Body,
+                msg,
+                a.w - QUIT_GAP - if rows > 0 { 160. } else { 16. },
+            ),
+            a.x,
+            a.footer,
+            color,
+        );
+        self.quit_footer(m, a, rows > 0);
     }
 
     fn direct(&mut self, m: &mut Menu<'_>, a: Area) {
@@ -610,6 +644,7 @@ impl Canvas<'_> {
             (s.as_str(), if *e { ALERT } else { MINT })
         });
         self.text(Body, self.fit(Body, s, inside), left, y + 158., c);
+        self.quit_footer(m, a, false);
     }
 }
 mod settings;

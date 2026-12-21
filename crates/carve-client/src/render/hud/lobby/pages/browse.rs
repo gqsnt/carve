@@ -10,10 +10,11 @@ impl Canvas<'_> {
     fn pager(&mut self, m: &mut Menu<'_>, a: Area, tip: &str) {
         let (page, pages) = m.browse.page(m.page == Page::Ranks);
         let y = a.footer;
-        let x = a.end() - 295.;
+        let right = a.end() - QUIT_GAP;
+        let x = right - 295.;
         for (start, label, forward, enabled) in [
             (x, "Prev", false, page > 1),
-            (a.end() - 75., "Next", true, page < pages),
+            (right - 75., "Next", true, page < pages),
         ] {
             if enabled {
                 self.chip(
@@ -35,7 +36,8 @@ impl Canvas<'_> {
         } else {
             (tip, DULL)
         };
-        self.text(Body, self.fit(Body, s, a.w - 310.), a.x, y, c);
+        self.text(Body, self.fit(Body, s, a.w - QUIT_GAP - 310.), a.x, y, c);
+        self.quit_footer(m, a, true);
     }
 
     pub(super) fn hub_maps(&mut self, m: &mut Menu<'_>, mut a: Area) {

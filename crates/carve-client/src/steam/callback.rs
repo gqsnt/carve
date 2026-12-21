@@ -142,6 +142,7 @@ fn read<'a>(s: &mut TcpStream, buf: &'a mut [u8], stop: &Stop) -> Option<&'a str
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => thread::park_timeout(POLL),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -186,6 +187,7 @@ pub(super) fn listen(
                 thread::park_timeout(POLL);
                 continue;
             }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };
         let Some(query) = read(&mut s, &mut buf, stop) else {
