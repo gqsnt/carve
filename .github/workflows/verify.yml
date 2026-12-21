@@ -10,6 +10,9 @@ permissions:
 jobs:
   native:
     name: Native ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     strategy:
       fail-fast: false
       matrix:

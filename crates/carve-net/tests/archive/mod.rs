@@ -32,7 +32,10 @@ fn vectors(section: &str, end: &str, tag: &str) -> Vec<Vec<u8>> {
 #[test]
 fn original_source_all_23_packets_and_13_reliable_keys() {
     assert_eq!(
-        format!("{:x}", Sha256::digest(ARCHIVE.as_bytes())),
+        format!(
+            "{:x}",
+            Sha256::digest(ARCHIVE.replace("\r\n", "\n").as_bytes())
+        ),
         "4f146aa5335eaa4ee7882374530a8798bcb0a556e7295e0af67bd6a87b6ade3f"
     );
     let packets = vectors("const PACKETS:", "const KEYS:", "PacketKind::");

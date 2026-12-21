@@ -235,7 +235,17 @@ fn cancel_interrupts_a_partial_callback_and_expired_or_missing_profile_is_guest(
     thread::sleep(Duration::from_millis(45));
     m.steam_action()?;
     let mut response = String::new();
-    stalled.read_to_string(&mut response)?;
+    match stalled.read_to_string(&mut response) {
+        Ok(_) => (),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::UnexpectedEof
+            ) => {}
+        Err(e) => return Err(e.into()),
+    }
     assert!(!m.signing_in() && !dir.join(FILE).exists());
     m.options.profile.data.auth_ticket = Some(FILE.into());
     assert!(m.options.ticket()?.is_none());
