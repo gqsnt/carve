@@ -146,6 +146,75 @@ impl Canvas<'_> {
             self.opacity(start, line.life.as_secs_f32().min(1.));
         }
     }
+    fn inspector(&mut self, g: &Game, ui: &Interface) {
+        let i = ui.inspection(g);
+        if !i.probe && !i.clips && !i.triggers && !i.push {
+            return;
+        }
+        let x = self.anchor(ui, 0.025);
+        let y = if g.view.hud.watching.is_some() {
+            132.
+        } else {
+            77.
+        };
+        let mut top = label!("");
+        let mut detail = label!("");
+        if i.probe {
+            if let Some(hit) = i.hit {
+                top = label!("PROBE    {}   ·   {}", hit.contents, hit.surface);
+                detail = match hit.normal_z {
+                    Some(z) => label!(
+                        "{:.1} u   ·   {:.1} deg   ·   Normal Z {:+.3}",
+                        hit.distance,
+                        z.acos().to_degrees(),
+                        z
+                    ),
+                    None => label!("Inside solid"),
+                };
+            } else {
+                top = label!("PROBE    No hit");
+            }
+        }
+        let key = [
+            (i.clips, "Clip", [255, 88, 232, 255]),
+            (i.triggers, "Teleport", RED),
+            (i.push || i.triggers, "Push", [59, 245, 255, 255]),
+            (i.triggers, "Hurt", SAND),
+        ];
+        let tags: f32 = key
+            .iter()
+            .filter(|v| v.0)
+            .map(|v| self.width(Small, v.1) + 22.)
+            .sum();
+        let width = self
+            .width(Body, &top)
+            .max(self.width(Small, &detail))
+            .max(tags);
+        let lines = [!top.is_empty(), !detail.is_empty(), tags > 0.]
+            .into_iter()
+            .filter(|v| *v)
+            .count();
+        let halo = self.halo;
+        self.halo = false;
+        self.rect([x, y, width + 24., 14. + lines as f32 * 20.], 9., INK);
+        let mut row = y + 17.;
+        for (f, text, tone) in [(Body, &top, PAPER), (Small, &detail, SUB)] {
+            if !text.is_empty() {
+                self.text(f, text, x + 12., row, tone);
+                row += 20.;
+            }
+        }
+        let mut left = x + 12.;
+        for (visible, name, color) in key {
+            if visible {
+                self.rect([left, row - 3., 6., 6.], 2., color);
+                self.text(Small, name, left + 10., row, PAPER);
+                left += self.width(Small, name) + 22.;
+            }
+        }
+        self.halo = halo;
+    }
+
     fn performance(&mut self, g: &Game, ui: &Interface) {
         let position = g.motion.cadence.position;
         let stats = &ui.diagnostics;
@@ -368,6 +437,9 @@ impl Canvas<'_> {
                         }
                     }
                 }
+            }
+            if !preview && !board {
+                self.inspector(g, ui);
             }
             if !preview && !board && ui.zones_visible() && w >= 890. {
                 self.rule_legend(ui);

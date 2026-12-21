@@ -17,7 +17,64 @@ struct Brush {
     contents: u32,
 }
 
+/// Borrowed BSP piece from a bounded spatial query. Entity zero denotes
+/// a world brush. Props and displacement grids are never returned here.
+#[derive(Clone, Copy)]
+pub struct BrushRef<'a> {
+    pub bounds: Bounds,
+    pub contents: u32,
+    pub entity: u32,
+    pub planes: &'a [Plane],
+}
+
 impl Collision {
+    pub fn visit_brushes<'a>(
+        &'a self,
+        region: Bounds,
+        mask: u32,
+        mut visit: impl FnMut(BrushRef<'a>),
+    ) {
+        self.tree.visit(region, mask, |item| {
+            if item.sides > 0 && item.start < self.first_prop {
+                visit(BrushRef {
+                    bounds: item.bounds,
+                    contents: item.contents,
+                    entity: item.entity,
+                    planes: self.planes(item),
+                });
+            }
+        });
+    }
+
+    /// Attribute a camera point trace without enlarging the movement Trace.
+    /// A prop and the BSP world share entity zero. Check the actual contact,
+    /// not just whether a prop's bounding box encloses the end point.
+    pub fn point_hit_prop(&self, from: Vec3, to: Vec3, hit: &super::Trace) -> bool {
+        if hit.entity != 0 || hit.displacement || hit.fraction >= 1. || self.stats.prop_hulls == 0 {
+            return false;
+        }
+        let ray = Ray::new(from, to, Bounds::point(Vec3::ZERO));
+        let mut found = false;
+        self.tree.visit(ray.bounds, hit.contents, |item| {
+            if !found && item.sides > 0 && item.start >= self.first_prop {
+                found = clip_brush::<true>(
+                    &ray,
+                    self.planes(item),
+                    super::EPSILON,
+                    ContactRule::Crossing,
+                )
+                .is_some_and(|h| {
+                    if h.start {
+                        h.end && hit.all_solid
+                    } else {
+                        h.fraction == hit.fraction && h.normal == hit.normal
+                    }
+                });
+            }
+        });
+        found
+    }
+
     /// Retain the selected entity's brushes in map space, including bevels.
     /// The region comes from the model lump, with the entity transform applied.
     pub fn brush_model(&self, region: Bounds, mask: u32, entity: u32) -> Option<BrushModel> {
@@ -44,6 +101,20 @@ impl Collision {
 pub type Intervals = ArrayVec<(f32, f32), 32>;
 
 impl BrushModel {
+    /// Copy only the pieces selected for a client-side outline.
+    pub fn from_brushes(brushes: &[BrushRef<'_>]) -> Self {
+        Self {
+            parts: brushes
+                .iter()
+                .map(|b| Brush {
+                    bounds: b.bounds,
+                    planes: b.planes.into(),
+                    contents: b.contents,
+                })
+                .collect(),
+        }
+    }
+
     pub(super) fn solids(&self) -> impl Iterator<Item = (u32, &[Plane])> {
         self.parts.iter().map(|b| (b.contents, b.planes.as_ref()))
     }

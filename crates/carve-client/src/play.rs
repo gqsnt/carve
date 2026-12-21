@@ -396,7 +396,7 @@ impl PreparedScene {
             scene.atmosphere.correction.as_ref().map(|c| &c.path)
         );
         let mut world = World::streaming(gpu, scene, format, assets, eye)?;
-        world.set_exposure(o.exposure);
+        world.set_video(&o.profile.data.video, o.exposure);
         println!(
             "textures  {:?}  images {} B  geometry {} B",
             world.assets, world.image_bytes, world.geometry_bytes
@@ -446,6 +446,7 @@ impl PreparedScene {
         );
         play.mounted = mounted_paths(&self.level);
         play.world = self.world;
+        play.world.set_video(&o.profile.data.video, o.exposure);
         play.hud = self.hud;
         play.actors = self.actors;
         play.size = self.size;
@@ -685,7 +686,8 @@ impl Play {
         menu.apply_audio(self.game.sound.as_deref_mut());
         self.fov = menu.options.fov;
         self.game.spectate_smooth = menu.options.profile.data.spectate_smooth;
-        self.world.set_exposure(menu.options.exposure);
+        self.world
+            .set_video(&menu.options.profile.data.video, menu.options.exposure);
         menu.sync(&mut self.game);
     }
     /// Prime software pipelines on the disposable loading target, even on an empty map.
@@ -738,6 +740,7 @@ impl Play {
             .latency
             .prepare(Instant::now(), self.game.acquire_wait);
         let camera = self.camera();
+        self.ui.prepare_inspection(&self.game, camera);
         self.world.sync_brushes(gpu, &self.game);
         self.world.prepare(gpu, camera);
         self.actors

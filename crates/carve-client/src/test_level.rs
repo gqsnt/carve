@@ -101,3 +101,87 @@ pub(crate) fn instrumented_level(
     let server = Server::new(arena, physics, Box::new(db))?;
     Local::new(server, "Runner")
 }
+
+/// Parallel sight lines through each inspected content type. The initially
+/// disabled clip is in front of Hurt. The lift moves away from a fixed eye.
+pub(crate) fn inspection(extra_clips: usize) -> Result<crate::game::Game> {
+    use carve_bsp::{
+        Bounds, Entities, Mat3, Model, Vec3,
+        collision::{CollisionBuilder, Hull, LADDER, Level, PLAYERCLIP, Plane, SOLID, TRIGGER},
+    };
+    use carve_server::{Arena, Local, Server};
+    let mut b = CollisionBuilder::default();
+    let world = Bounds::new(Vec3::splat(-2000.), Vec3::splat(2000.));
+    b.cuboid(Bounds::new(world.min, world.max.with_z(0.)), SOLID, 0)?;
+    let block = |x, y| Bounds::point(Vec3::new(x, y, 48.)).expand(Vec3::splat(24.));
+    for (id, x, y, mask) in [
+        (1, 210., -160., TRIGGER),
+        (2, 210., -80., TRIGGER),
+        (3, 210., 0., TRIGGER),
+        (4, 100., 0., PLAYERCLIP),
+        (0, 210., 80., PLAYERCLIP),
+        (6, 210., 160., SOLID),
+        (0, 210., 240., LADDER),
+    ] {
+        b.cuboid(block(x, y), mask, id)?;
+    }
+    b.cuboid(
+        Bounds::point(Vec3::ZERO).expand(Vec3::splat(4.)),
+        TRIGGER,
+        5,
+    )?;
+    for i in 0..extra_clips {
+        b.cuboid(
+            block(400. + (i % 20) as f32 * 40., (i / 20) as f32 * 40.),
+            PLAYERCLIP,
+            0,
+        )?;
+    }
+    let bounds = block(210., 320.);
+    let planes = Vec3::AXES
+        .into_iter()
+        .flat_map(|axis| [axis, -axis])
+        .map(|normal| Plane {
+            normal,
+            distance: bounds.center().dot(normal) + 24.,
+        })
+        .collect();
+    let level = Level {
+        collision: b.finish_with_props(vec![Hull { bounds, planes }])?,
+        models: vec![Model {
+            bounds: world,
+            entity: Some(0),
+            origin: Vec3::ZERO,
+            rotation: Mat3::IDENTITY,
+            head: 0,
+            faces: 0..0,
+        }],
+        entities: Entities::parse(
+            br#"
+            { "classname" "worldspawn" }
+            { "classname" "trigger_teleport" "spawnflags" "1" "target" "dest" }
+            { "classname" "trigger_push" "speed" "-450" "pushdir" "0 90 0" "spawnflags" "1" }
+            { "classname" "trigger_hurt" "damage" "15" "spawnflags" "1" }
+            { "classname" "func_brush" "StartDisabled" "1" }
+            { "classname" "trigger_multiple" "spawnflags" "1" "OnStartTouch" "lift,Open,,0,1" }
+            { "classname" "func_movelinear" "targetname" "lift"
+              "movedir" "0 0 0" "movedistance" "64" "speed" "100" }
+            { "classname" "info_player_terrorist" "origin" "0 0 1" }
+            { "classname" "info_teleport_destination" "targetname" "dest" "origin" "0 0 1" }
+        "#
+            .to_vec(),
+        )?,
+    };
+    let arena = Arena::from_level(
+        "surf_inspect.bsp".as_ref(),
+        level,
+        Default::default(),
+        Default::default(),
+    )?;
+    let server = Server::new(
+        arena,
+        carve_sim::Physics::SURF,
+        Box::new(carve_db::Sqlite::memory()?),
+    )?;
+    crate::game::Game::local(Local::new(server, "Inspector")?, Default::default())
+}

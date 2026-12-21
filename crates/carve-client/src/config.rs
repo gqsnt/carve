@@ -31,6 +31,12 @@ pub struct Video {
     pub fov: f32,
     pub exposure: f32,
     pub shaded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fullbright: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_fog: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slope_tint: bool,
     pub texture_limit: u32,
 }
 
@@ -45,6 +51,9 @@ impl Default for Video {
             fov: 90.,
             exposure: 2.,
             shaded: false,
+            fullbright: false,
+            no_fog: false,
+            slope_tint: false,
             texture_limit: 1024,
         }
     }

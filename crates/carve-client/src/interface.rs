@@ -6,6 +6,8 @@ pub(crate) use context::{LastFinish, ResultKind};
 mod frame;
 mod interaction;
 pub(crate) use interaction::{Interaction, MenuInput};
+mod inspection;
+pub use inspection::InspectCommand;
 mod intent;
 pub use intent::SessionCommand;
 mod protect;
@@ -73,6 +75,7 @@ pub enum Intent {
     InvalidCommand,
     Command(SessionCommand),
     Ssj(crate::config::SsjCommand),
+    Inspect(InspectCommand),
     Navigate(carve_net::world::Navigate),
     Browse(carve_net::browse::Ask),
     Panel(SessionCommand),
@@ -102,7 +105,9 @@ impl Intent {
     }
 
     pub fn typed(line: Text) -> Self {
-        crate::config::SsjCommand::parse(&line).map_or_else(|| Self::command(line), Self::Ssj)
+        InspectCommand::parse(&line)
+            .or_else(|| crate::config::SsjCommand::parse(&line).map(Self::Ssj))
+            .unwrap_or_else(|| Self::command(line))
     }
 }
 
@@ -122,6 +127,9 @@ pub fn address(input: &str) -> Result<SocketAddr> {
 /// Local lifecycle commands are consumed here before the server sees any
 /// console input. Chat text and plugin binds do not pass through this parser.
 pub fn client_command(line: &str) -> Result<Option<Intent>> {
+    if let Some(intent) = InspectCommand::parse(line) {
+        return Ok(Some(intent));
+    }
     if let Some(cmd) = crate::config::SsjCommand::parse(line) {
         return Ok(Some(Intent::Ssj(cmd)));
     }
@@ -403,6 +411,7 @@ pub struct Interface {
     pub crosshair: bool,
     pub zones: bool,
     pub zone: zone_editor::Editor,
+    inspection: inspection::Inspection,
     pub debug: bool,
     pub fps: f32,
     pub draws: usize,
@@ -440,6 +449,7 @@ impl Default for Interface {
             crosshair: true,
             zones: false,
             zone: Default::default(),
+            inspection: Default::default(),
             debug: false,
             fps: 0.,
             draws: 0,
@@ -614,6 +624,7 @@ impl Interface {
         }
     }
     pub fn update(&mut self, game: &Game, delta: Duration) {
+        self.guard_inspection(game);
         for line in self
             .text
             .log

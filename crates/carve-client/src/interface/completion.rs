@@ -160,6 +160,13 @@ impl Cycle {
                 for name in runner_commands(Some(mode), features) {
                     word(name);
                 }
+                // Do not complete a short server command like !pr into
+                // a local toggle, even when the Hub disables that command.
+                if matches!(tag, "!" | "/") && query.len() >= 3 {
+                    for command in ["probe", "showclips", "showtriggers", "showpush"] {
+                        word(command);
+                    }
+                }
             }
         }
         self.count = count;
@@ -301,6 +308,20 @@ mod tests {
                 "!ghost next",
             ),
             (ClientModal::Chat, Mode::Surf, Features::ALL, "/wrb", "/wrb"),
+            (
+                ClientModal::Chat,
+                Mode::Surf,
+                Features::ALL,
+                "/prob",
+                "/probe",
+            ),
+            (
+                ClientModal::Chat,
+                Mode::Bhop,
+                Features::NONE,
+                "!showp",
+                "!showpush",
+            ),
             (ClientModal::Chat, Mode::Bhop, Features::ALL, "!wrs", "!wrs"),
             (
                 ClientModal::Chat,

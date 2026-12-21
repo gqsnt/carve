@@ -3,7 +3,7 @@
 mod build;
 pub mod cooked;
 mod model;
-pub use model::{BrushModel, Intervals};
+pub use model::{BrushModel, BrushRef, Intervals};
 mod rotor;
 pub use rotor::{BrushContacts, Rotor};
 mod props;

@@ -239,6 +239,7 @@ impl Intent {
             | Self::Palette
             | Self::Studio
             | Self::Ssj(_)
+            | Self::Inspect(_)
             | Self::Zones
             | Self::Console
             | Self::Settings

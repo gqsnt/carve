@@ -281,6 +281,7 @@ impl Interface {
     }
 
     pub fn arrive(&mut self, game: &mut Game) {
+        self.inspection = Default::default();
         self.watch_request = None;
         self.chat.invalidate();
         game.controls.restore_score_keys();

@@ -17,6 +17,10 @@ pub enum Setting {
     Textures,
     Exposure,
     Limit,
+    Fullbright,
+    NoFog,
+    SlopeTint,
+    SpectateSmooth,
     Hud,
     Crosshair,
     TurnSpeed,
@@ -77,7 +81,10 @@ impl Section {
             Self::Game => &[Name, CalmChat, CalmCommands, ChatHeight, ConsoleHeight],
             Self::Controls => &[Sensitivity, Yaw, Pitch, Invert, TurnSpeed],
             Self::Binds => &[],
-            Self::Video => &[Fullscreen, Fps, Vsync, Fov, Textures, Exposure, Limit],
+            Self::Video => &[
+                Fullscreen, Fps, Vsync, Fov, Textures, Exposure, Limit, Fullbright, NoFog,
+                SlopeTint,
+            ],
             Self::Audio => &[
                 Volume(Channel::Master),
                 Preset,
@@ -90,7 +97,7 @@ impl Section {
                 Volume(Channel::Peers),
                 Teleport,
             ],
-            Self::Hud => &[Hud, Palette, Safe, Stats, Zones],
+            Self::Hud => &[Hud, Palette, Safe, Stats, Zones, SpectateSmooth],
             Self::Crosshair => match o.profile.data.hud.options.reticle.style {
                 Sight::Off => &[Crosshair, Color, Opacity, Outline],
                 _ if !o.crosshair => &[Crosshair, Color, Opacity, Outline],
@@ -110,7 +117,8 @@ impl Setting {
             TurnSpeed => "TURNBINDS",
             Fullscreen | Fps | Vsync | Palette | Safe => "DISPLAY",
             Fov => "CAMERA",
-            Textures | Exposure | Limit => "RENDERING",
+            Textures | Exposure | Limit | Fullbright | NoFog | SlopeTint => "RENDERING",
+            SpectateSmooth => "WATCH",
             Volume(Channel::Master) | Preset => "MASTER",
             Volume(_) => "MIXER",
             Teleport => "EXTRA",
@@ -164,6 +172,10 @@ impl Setting {
             Self::Fps => "Frame limit",
             Self::Fullscreen => "Fullscreen",
             Self::Vsync => "Vertical sync",
+            Self::Fullbright => "Fullbright",
+            Self::NoFog => "No fog",
+            Self::SlopeTint => "Slope tint",
+            Self::SpectateSmooth => "Smooth live spectating",
             Self::Textures => "Map detail",
             Self::Exposure => "Exposure",
             Self::Limit => "Texture size",
@@ -187,6 +199,10 @@ impl Setting {
             Self::Fps => "Use 0 for uncapped",
             Self::Fullscreen => "Borderless on this display",
             Self::Vsync => "Match display refresh",
+            Self::Fullbright => "Even lighting with surface shading",
+            Self::NoFog => "Remove map fog",
+            Self::SlopeTint => "Teal ramps, sand floors, violet walls",
+            Self::SpectateSmooth => "Buffer two ticks to smooth uneven arrivals",
             Self::Textures => "Next map",
             Self::Exposure => "Lightmap brightness, 0.1 to 16",
             Self::Limit => "Next map · longest side in pixels",
@@ -228,6 +244,10 @@ impl Setting {
             Self::Fullscreen => write!(text, "{}", on(o.fullscreen)),
             Self::Vsync => write!(text, "{}", on(o.vsync)),
             Self::Textures => write!(text, "{}", if o.shaded { "Shaded" } else { "Textured" }),
+            Self::Fullbright => write!(text, "{}", on(o.profile.data.video.fullbright)),
+            Self::NoFog => write!(text, "{}", on(o.profile.data.video.no_fog)),
+            Self::SlopeTint => write!(text, "{}", on(o.profile.data.video.slope_tint)),
+            Self::SpectateSmooth => write!(text, "{}", on(o.profile.data.spectate_smooth)),
             Self::Exposure => write!(text, "{}", o.exposure),
             Self::Limit => write!(text, "{}", o.texture_limit),
             Self::Hud => write!(text, "{:?}", o.hud_view),
@@ -288,6 +308,10 @@ impl Setting {
             self,
             Self::Fullscreen
                 | Self::Vsync
+                | Self::Fullbright
+                | Self::NoFog
+                | Self::SlopeTint
+                | Self::SpectateSmooth
                 | Self::Textures
                 | Self::Hud
                 | Self::Crosshair
@@ -387,7 +411,9 @@ impl Lobby {
         play.ui.hints = self.options.binds.course_hints();
         play.ui.practice_hints = self.options.binds.practice_hints();
         play.fov = self.options.fov;
-        play.world.set_exposure(self.options.exposure);
+        play.world
+            .set_video(&self.options.profile.data.video, self.options.exposure);
+        play.game.spectate_smooth = self.options.profile.data.spectate_smooth;
         #[cfg(feature = "audio")]
         if let Some(output) = &mut play.game.sound {
             output.levels(self.options.profile.data.audio);
@@ -467,6 +493,10 @@ impl Lobby {
                 Vsync => c.video.vsync = !o.vsync,
                 Textures => c.video.shaded = index == 1,
                 Exposure => c.video.exposure = s.parse()?,
+                Fullbright => c.video.fullbright = !c.video.fullbright,
+                NoFog => c.video.no_fog = !c.video.no_fog,
+                SlopeTint => c.video.slope_tint = !c.video.slope_tint,
+                SpectateSmooth => c.spectate_smooth = !c.spectate_smooth,
                 Limit => c.video.texture_limit = s.parse()?,
                 Hud => {}
                 Crosshair => {
@@ -521,7 +551,7 @@ impl Lobby {
             Textures => o.shaded = c.video.shaded,
             Exposure => o.exposure = c.video.exposure,
             Limit => o.texture_limit = c.video.texture_limit,
-            Hud => {}
+            Hud | Fullbright | NoFog | SlopeTint | SpectateSmooth => {}
             Crosshair => o.crosshair = c.hud.options.crosshair,
             Stats => o.stats = c.hud.options.stats,
             Zones => o.zones = c.hud.options.zones,
@@ -639,6 +669,34 @@ impl Lobby {
 mod tests {
     use super::*;
     use winit::{event::MouseButton, keyboard::KeyCode::*};
+
+    #[test]
+    fn visual_switches_are_sparse_and_independent() -> Result<()> {
+        let options =
+            Options::parse(vec!["--no-config".into(), "--no-cfg".into()])?.context("options")?;
+        let mut m = Lobby::new(options);
+        let baseline = toml::to_string(&m.options.profile.data)?;
+        for (field, key) in [
+            (Setting::Fullbright, "fullbright"),
+            (Setting::NoFog, "no_fog"),
+            (Setting::SlopeTint, "slope_tint"),
+            (Setting::SpectateSmooth, "spectate_smooth"),
+        ] {
+            assert!(!baseline.contains(key));
+            assert_eq!(field.value(&m.options).as_str(), "Off");
+            m.setting(field)?;
+            assert_eq!(field.value(&m.options).as_str(), "On");
+            let active = toml::to_string(&m.options.profile.data)?;
+            assert!(active.contains(&format!("{key} = true")));
+            assert_eq!(
+                toml::from_str::<crate::config::ClientConfig>(&active)?,
+                m.options.profile.data
+            );
+            m.setting(field)?;
+            assert_eq!(toml::to_string(&m.options.profile.data)?, baseline);
+        }
+        Ok(())
+    }
 
     #[test]
     fn precise_fields_and_additional_keys_preserve_profiles() -> Result<()> {

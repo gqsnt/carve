@@ -178,6 +178,16 @@ impl Session {
             }
         }
         match intent {
+            Intent::Inspect(cmd) => {
+                if let Screen::Game(p) = &mut self.screen {
+                    p.ui.inspect(&p.game, cmd);
+                    if p.game.controls.modal() == ClientModal::Chat {
+                        return self.intent(Intent::Resume);
+                    }
+                } else {
+                    self.lobby.error("Load a map to inspect collision");
+                }
+            }
             Intent::Ssj(carve_client::config::SsjCommand::Open) => {
                 if self.screen.modal() == ClientModal::Lobby && self.lobby.page == Page::Ssj {
                     if self.lobby.has_session() {

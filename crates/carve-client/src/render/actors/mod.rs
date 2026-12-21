@@ -88,6 +88,7 @@ pub struct Actors {
     pub runners: usize,
     pub zones: usize,
     lines: course::Lines,
+    inspector: course::Inspector,
     beams: Vec<crate::scene::Beam>,
 }
 
@@ -188,6 +189,7 @@ impl Actors {
             runners: 0,
             zones: 0,
             lines: course::Lines::default(),
+            inspector: Default::default(),
         }
     }
     pub(crate) fn sample(&mut self, game: &Game) {
@@ -287,6 +289,7 @@ impl Actors {
                 self.lines
                     .draw(&game.arena.map, game.zones(), cam, height, &mut self.parts);
         }
+        self.inspector.draw(game, ui, cam, height, &mut self.parts);
         if let Some((draft, face)) = ui.zone.preview() {
             course::draft(&mut self.parts, cam, height, draft.zone, face);
         }

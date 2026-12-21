@@ -6,6 +6,7 @@ struct Frame {
     distance: vec4f,
     sky_fog: vec4f,
     sky_distance: vec4f,
+    render_flags: vec4u, // fullbright, no fog, slope tint, reserved
 }
 struct Paint {
     tint: vec4f,
@@ -187,7 +188,10 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
         let diffuse=max(dot(n,view.sun.xyz),0.);
         let hemi=0.52+0.12*n.z+0.46*diffuse;
         var ambient=vec3f(hemi);
-        if i.light.x>=0.{
+        if view.render_flags.x!=0u {
+            // Keep direction and texture detail visible on unlit faces.
+            ambient=vec3f(0.78+0.22*hemi);
+        } else if i.light.x>=0.{
             let light=textureSampleLevel(charts,edge,i.light,0.).rgb;
             // The UNORM atlas holds sqrt(linear)/2. Four undoes that
             // packing. Exposure is applied once, in linear light. Roll off
@@ -231,10 +235,17 @@ fn color(i:Varying, texel:vec4f,dx:vec4f,dy:vec4f,grad:vec3f)->vec4f {
             let scatter=mix(i.tint.rgb,sky(vec3f(0.,0.,1.)),0.32*body);
             c=(scatter*body+sky(reflect(-d,surface))*reflection)/alpha;
         }
+        if view.render_flags.z!=0u && !is_sky && (flags&64u)==0u {
+            // Tint only the visible surface. Preserve its texture contrast.
+            let ramp=n.z>0. && n.z<0.7;
+            let tint=select(select(vec3f(0.42,0.34,0.59),vec3f(0.93,0.67,0.36),n.z>=0.7),
+                            vec3f(0.05,0.78,0.76),ramp);
+            c=mix(c,tint*(0.24+0.76*dot(c,vec3f(0.2126,0.7152,0.0722))),select(0.13,0.31,ramp));
+        }
         let fog=select(view.fog,view.sky_fog,is_sky);
         let range=select(view.distance,view.sky_distance,is_sky);
         fog_rgb=fog.rgb;
-        mix_fog=select(clamp((eye_distance-range.x)*range.y,0.,fog.w),0.,(flags&256u)!=0u);
+        mix_fog=select(clamp((eye_distance-range.x)*range.y,0.,fog.w),0.,(flags&256u)!=0u || view.render_flags.y!=0u);
         linear=finish(c);
     }
     if view.sun.w>0. {

@@ -31,7 +31,7 @@ pub use target::Target;
 pub(crate) use target::opaque_scene;
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Frame {
     clip: [[f32; 4]; 4],
@@ -41,9 +41,12 @@ struct Frame {
     distance: [f32; 4],
     sky_fog: [f32; 4],
     sky_distance: [f32; 4],
+    render_flags: [u32; 4],
 }
+const _: () = assert!(std::mem::offset_of!(Frame, render_flags) % 16 == 0);
+
 impl Frame {
-    fn new(camera: Camera, sky: &Sky, exposure: f32, weight: f32) -> Self {
+    fn new(camera: Camera, sky: &Sky, exposure: f32, weight: f32, render_flags: [u32; 4]) -> Self {
         let color = |f: Fog| f.color.extend(f.density).to_array();
         let range = |f: Fog| [f.start, (f.end - f.start).recip(), 0., 0.];
         Self {
@@ -54,6 +57,7 @@ impl Frame {
             distance: range(sky.world_fog),
             sky_fog: color(sky.fog),
             sky_distance: range(sky.fog),
+            render_flags,
         }
     }
 }
@@ -63,6 +67,7 @@ pub struct World {
     pub plan: Plan,
     pub exposure: f32,
     map_exposure: f32,
+    render_flags: [u32; 4],
     correction: Option<Correction>,
     pub(crate) age: Duration,
     pub assets: Stats,
@@ -256,9 +261,20 @@ impl World {
             blend_sheets,
             exposure: atmosphere.exposure,
             map_exposure: atmosphere.exposure,
+            render_flags: [0; 4],
             correction,
             age: Duration::ZERO,
         })
+    }
+
+    pub(crate) fn set_video(&mut self, video: &crate::config::Video, exposure: f32) {
+        self.set_exposure(exposure);
+        self.render_flags = [
+            u32::from(video.fullbright),
+            u32::from(video.no_fog),
+            u32::from(video.slope_tint),
+            0,
+        ];
     }
 
     pub(crate) fn set_exposure(&mut self, value: f32) {
@@ -318,7 +334,13 @@ impl World {
         gpu.write_buffer(
             &self.params,
             0,
-            bytes_of(&Frame::new(camera, &self.sky, self.exposure, weight)),
+            bytes_of(&Frame::new(
+                camera,
+                &self.sky,
+                self.exposure,
+                weight,
+                self.render_flags,
+            )),
         );
     }
     pub fn draw(&self, pass: &mut RenderPass<'_>) {

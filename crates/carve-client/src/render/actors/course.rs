@@ -1,3 +1,5 @@
+mod inspector;
+pub(super) use inspector::Inspector;
 mod outline;
 
 use super::{BLUE, GOLD, MINT, Part};

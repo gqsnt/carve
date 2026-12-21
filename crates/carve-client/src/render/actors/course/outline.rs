@@ -1,5 +1,5 @@
 //! Recover the visible edges from a mapper's convex pieces. Only runs
-//! when the F8 course changes. No map render materials are required.
+//! when the F8 course or inspector neighborhood changes. No map render materials are required.
 use anyhow::{Result, ensure};
 use carve_bsp::{
     Bounds, Vec3,
@@ -93,13 +93,23 @@ fn exterior(
     Ok(())
 }
 
+/// Each pair of support planes has to visit every other side.
+pub(super) fn work(counts: impl Iterator<Item = usize>) -> usize {
+    let (pairs, sides) = counts.fold((0usize, 0usize), |(pairs, sides), n| {
+        (
+            pairs.saturating_add(n.saturating_pow(2)),
+            sides.saturating_add(n),
+        )
+    });
+    pairs.saturating_mul(sides)
+}
+
 pub(super) fn edges(model: &BrushModel, budget: &mut usize) -> Result<Vec<Edge>> {
-    let sides: usize = model.parts().map(|(_, planes)| planes.len()).sum();
+    let cost = work(model.parts().map(|(_, planes)| planes.len()));
+    ensure!(cost <= *budget, "brush outline exceeds work limit");
+    *budget -= cost;
     let mut out = vec![];
     for (bounds, planes) in model.parts() {
-        let cost = planes.len().saturating_pow(2).saturating_mul(sides);
-        ensure!(cost <= *budget, "brush outline exceeds work limit");
-        *budget -= cost;
         let outer = bounds.expand(Vec3::splat(1.));
         for (i, &p) in planes.iter().enumerate() {
             for &q in &planes[..i] {

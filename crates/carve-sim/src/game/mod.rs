@@ -669,6 +669,21 @@ impl Map {
         Ok(())
     }
 
+    /// Read-only client inspection of the same compiled entity and
+    /// per-runner switches used for collisions. World brushes are always on.
+    pub fn entity_enabled(&self, state: &MapState, entity: u32) -> bool {
+        let id = self.node_id(entity);
+        entity == 0 || id == NONE || self.enabled(id, &state.switches)
+    }
+
+    /// The compiled vector accounts for map angles, defaults and signed speeds.
+    pub fn push_velocity(&self, entity: u32) -> Option<Vec3> {
+        match self.nodes.get(self.node_id(entity) as usize)?.kind {
+            Kind::Push { velocity, .. } => Some(velocity),
+            _ => None,
+        }
+    }
+
     pub fn block(&self, entity: u32) -> bool {
         self.nodes
             .get(self.node_id(entity) as usize)

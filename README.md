@@ -50,7 +50,13 @@ Use `!spec` to watch WR, leave a replay or resume it where you left off. An expl
 
 Hold **Tab** to see course times and players on either side of your sights. In play, right-click once to unlock the pointer until you release Tab. Click **Spec** beside a runner to follow them. In Watch, Tab gives you the pointer immediately. Use the buttons below the board or Left and Right to switch live runners. The commands are `!spec live prev` and `!spec live next`.
 
-Type `!p` during playback to practice from that frame. Carve saves and selects the frame so `!tele` restores its pose, speed and clock. If all 15 slots are full, Practice still starts and keeps every existing save. If the position is blocked, step one tick and try again. Use `!saveloc` for up to 15 checkpoints and `!cp` or `!saves` to browse them. Use `!style` to change movement style. Delete the selected checkpoint with `!delsave`, a numbered one with `!delsave 3`, or all with `!clearsaves`.
+Type `!p` during playback to practice from that frame. With compatible recorded inputs this restores the full player and map state, including moving platforms and pending trigger actions. Ghost-only or incompatible recordings use the displayed pose and an estimated velocity. Carve saves and selects the frame so `!tele` restores its pose, speed and clock. If all 15 slots are full, Practice still starts and keeps every existing save. If the position is blocked, step one tick and try again. Use `!saveloc` for up to 15 checkpoints and `!cp` or `!saves` to browse them. Use `!style` to change movement style. Delete the selected checkpoint with `!delsave`, a numbered one with `!delsave 3`, or all with `!clearsaves`.
+
+For a Surf stage drill, use `!s2 p` for stage 2, then `!repeat fast` for a 0.20 s retry, `!repeat 0.5` for half a second or `!repeat default` for 1.5 s. Custom delays are limited to 0.15–3 s. Use `!m` to leave the drill.
+
+**Settings → Video** has Fullbright, No fog and Slope tint. Teal marks ramp angles, sand marks standable faces and violet marks walls and ceilings. These are visual cues based on the visible surface. For live spectating under uneven packet delivery, turn on **Settings → HUD → Smooth live spectating** to buffer two ticks.
+
+In Practice, Spectate or before starting, use `!probe` to inspect the first collision along the camera ray, `!showclips` for magenta player clips, `!showtriggers` for red teleports, amber damage volumes and cyan pushes, or `!showpush` for just the pushes and their direction. Repeat a command to switch it off. Clean hides the inspector. Starting a timed run or changing maps turns it off.
 
 The Practice clock is unranked. It carries the time from a run or replay, resets in Start and runs on exit. Noclip and stage or end teleports disable time comparisons. Re-enter Start or restore a clocked checkpoint to enable them again. Tab shows the current save and your actual checkpoint bindings.
 
