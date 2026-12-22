@@ -4,6 +4,16 @@ Carve is a standalone surf and bunnyhop engine. The client and headless server s
 
 Bring your own CS:S maps. The client can resolve materials from a local game installation or draw procedural materials with baked lighting. No game content ships with this repository. Read [content provenance](docs/PROVENANCE.md) before sharing a build or cache.
 
+## Why a standalone engine?
+
+Surf and bunnyhop are movement games: the line you choose, how you catch a ramp, and how reliably you can repeat a correction matter more than the rest of a traditional FPS. Carve focuses on that experience rather than recreating Counter-Strike combat.
+
+- **Practice locally:** the client and server run in a single process, with the same fixed-tick movement rules used online.
+- **Make runs worth keeping:** course timing, saved practice positions, records, replay viewing and ghost comparisons are part of the engine.
+- **Use existing maps:** load your own maps and local materials; the engine ships no Counter-Strike game assets.
+
+[Build and play](#build-and-play) · [Movement tools](#movement-tools) · [Status and verification](STATUS.md) · [Content provenance](docs/PROVENANCE.md)
+
 ## Build and play
 
 Use Rustup with the [pinned Rust toolchain](rust-toolchain.toml), a C compiler and a platform linker. The default build compiles SQLite and zstd from source. Linux clients use runtime graphics, window and audio libraries. A headless server needs no display or audio device.
